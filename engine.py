@@ -29,7 +29,7 @@ from lcd_renderer import (
     render_metrics_lcd,
 )
 from m3_theme import DEFAULT_THEME_KEY, THEMES, get_theme
-from media_downscaler import LocalMediaProxy, downscale_image_bytes
+from media_downscaler import VideoDownscaler, downscale_image_bytes, read_mp4_range
 
 APP_NAME = "Kraken Stats"
 APP_DIR = Path(os.environ.get("APPDATA", tempfile.gettempdir())) / "KrakenStats"
@@ -531,26 +531,30 @@ _IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
 
 
 class WebBrowser:
-    """Headless Chrome/Edge (Playwright + CDP + optional local 320x320 media downscaler)."""
+    """Headless Chrome/Edge (Playwright + CDP + same-origin authenticated 320x320 media downscaler)."""
 
     def __init__(self, downscale_enabled: Optional[Callable[[], bool]] = None) -> None:
         self.pw = None
         self.browser = None
         self.page = None
         self.cdp = None
-        self.proxy: Optional[LocalMediaProxy] = None
+        self.video_ds = VideoDownscaler()
         self._downscale_enabled = downscale_enabled or (lambda: True)
         self.failed = False
         self.current_url: Optional[str] = None
+
+    def _cookie_header_for(self, url: str) -> str:
+        try:
+            cookies = self.page.context.cookies([url])
+            return "; ".join(f"{c['name']}={c['value']}" for c in cookies if c.get("name"))
+        except Exception:
+            return ""
 
     def _route_handler(self, route) -> None:
         try:
             req = route.request
             url = req.url
             if not self._downscale_enabled():
-                route.continue_()
-                return
-            if self.proxy and self.proxy.is_proxy_url(url):
                 route.continue_()
                 return
             if not url.startswith(("http://", "https://")):
@@ -560,9 +564,17 @@ class WebBrowser:
             path_low = urlparse(url).path.lower()
             rtype = req.resource_type
 
-            # Videos -> local ffmpeg 320x320 proxy with HTTP Range 206 support
-            if (rtype == "media" or path_low.endswith(_VIDEO_EXTS)) and self.proxy and self.proxy.base_url:
-                route.continue_(url=self.proxy.video_url(url))
+            # Videos -> cookie-authenticated local 320p MP4 fulfilled on the SAME origin
+            if rtype == "media" or path_low.endswith(_VIDEO_EXTS):
+                cookie_hdr = self._cookie_header_for(url)
+                referer = req.headers.get("referer", "")
+                mp4_path = self.video_ds.get_or_transcode(url, cookie_header=cookie_hdr, referer=referer)
+                if mp4_path is not None:
+                    status, headers, body = read_mp4_range(mp4_path, req.headers.get("range"))
+                    route.fulfill(status=status, headers=headers, body=body)
+                    return
+                # Transparent fallback: play original video directly (no redirect loop!)
+                route.continue_()
                 return
 
             # Static images & animated GIFs -> local 320x320 downscale (GIF -> anim WebP)
@@ -606,9 +618,6 @@ class WebBrowser:
             return False
 
         try:
-            self.proxy = LocalMediaProxy()
-            self.proxy.start()
-
             self.pw = sync_playwright().start()
             launch_args = [
                 "--autoplay-policy=no-user-gesture-required",
@@ -681,7 +690,6 @@ class WebBrowser:
             lambda: self.page and self.page.close(),
             lambda: self.browser and self.browser.close(),
             lambda: self.pw and self.pw.stop(),
-            lambda: self.proxy and self.proxy.close(),
         ):
             try:
                 fn()
@@ -691,7 +699,6 @@ class WebBrowser:
         self.page = None
         self.browser = None
         self.pw = None
-        self.proxy = None
         self.current_url = None
 
 

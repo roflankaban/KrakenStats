@@ -1,10 +1,9 @@
-"""Local 320x320 media downscaler (images, animated GIFs -> WebP, and HTTP video proxy via ffmpeg)."""
+"""Local 320x320 media downscaler (images, animated GIFs -> WebP, and cookie-authenticated MP4 video cache)."""
 
 from __future__ import annotations
 
 from collections import OrderedDict
 import hashlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import os
 import shutil
@@ -14,8 +13,7 @@ import tempfile
 import threading
 import time
 from typing import Dict, Optional, Tuple
-from urllib.parse import parse_qs, quote, urlparse
-import urllib.request
+from urllib.parse import urlparse
 
 from PIL import Image, ImageSequence
 
@@ -23,6 +21,7 @@ TARGET_MAX = 320
 DISK_CACHE_DIR = os.path.join(tempfile.gettempdir(), "KrakenStats_media_cache")
 MAX_DISK_CACHE_BYTES = 150 * 1024 * 1024  # 150 MB
 MAX_MEM_CACHE_BYTES = 32 * 1024 * 1024    # 32 MB
+FAILED_TTL_SEC = 120.0
 _CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
 
@@ -248,28 +247,81 @@ def downscale_image_bytes(
 
 
 # ---------------------------------------------------------------------------
-# Local HTTP Video Downscaling Proxy (ffmpeg NVENC / libx264 + HTTP Range 206)
+# Cookie-Authenticated Same-Origin Video Downscaler (ffmpeg NVENC / libx264)
 # ---------------------------------------------------------------------------
 
-class _ProxyState:
+def read_mp4_range(
+    mp4_path: str,
+    range_header: Optional[str],
+    max_chunk: int = 2 * 1024 * 1024,
+) -> Tuple[int, Dict[str, str], bytes]:
+    """Read full or HTTP Range slice of a cached MP4 for same-origin Playwright route.fulfill()."""
+    total = os.path.getsize(mp4_path)
+    start, end = 0, total - 1
+    status = 200
+
+    if range_header and range_header.lower().startswith("bytes="):
+        spec = range_header[6:].split(",", 1)[0].strip()
+        if "-" in spec:
+            p0, p1 = spec.split("-", 1)
+            p0, p1 = p0.strip(), p1.strip()
+            if p0 and p1:
+                start = max(0, min(total - 1, int(p0)))
+                end = max(start, min(total - 1, int(p1)))
+            elif p0:
+                start = max(0, min(total - 1, int(p0)))
+                end = min(total - 1, start + max_chunk - 1)
+            elif p1:
+                suffix = max(1, int(p1))
+                start = max(0, total - suffix)
+                end = total - 1
+            status = 206
+
+    length = max(0, end - start + 1)
+    with open(mp4_path, "rb") as f:
+        f.seek(start)
+        body = f.read(length)
+
+    headers: Dict[str, str] = {
+        "Content-Type": "video/mp4",
+        "Accept-Ranges": "bytes",
+        "Content-Length": str(len(body)),
+        "Cache-Control": "no-store",
+    }
+    if status == 206:
+        actual_end = start + len(body) - 1 if body else start
+        headers["Content-Range"] = f"bytes {start}-{actual_end}/{total}"
+    return status, headers, body
+
+
+class VideoDownscaler:
+    """Locally transcodes authenticated videos to cached <=320x320 MP4 (NVENC -> libx264)."""
+
     def __init__(self) -> None:
         self.ffmpeg = find_ffmpeg()
-        self.locks_guard = threading.Lock()
-        self.url_locks: Dict[str, threading.Lock] = {}
-        self.nvenc_ok: Optional[bool] = None  # lazily tested on first transcode
+        self._guard = threading.Lock()
+        self._url_locks: Dict[str, threading.Lock] = {}
+        self._failed: Dict[str, float] = {}
+        self.nvenc_ok: Optional[bool] = None
         _ensure_cache_dir()
 
-    def get_lock(self, key: str) -> threading.Lock:
-        with self.locks_guard:
-            lk = self.url_locks.get(key)
+    def _get_lock(self, key: str) -> threading.Lock:
+        with self._guard:
+            lk = self._url_locks.get(key)
             if lk is None:
                 lk = threading.Lock()
-                self.url_locks[key] = lk
+                self._url_locks[key] = lk
             return lk
 
-    def get_or_transcode(self, url: str) -> Optional[str]:
-        if not self.ffmpeg:
+    def get_or_transcode(
+        self,
+        url: str,
+        cookie_header: str = "",
+        referer: str = "",
+    ) -> Optional[str]:
+        if not self.ffmpeg or not url:
             return None
+
         key = _url_hash(url)
         out_path = os.path.join(DISK_CACHE_DIR, f"vid_{key}.mp4")
         if os.path.exists(out_path) and os.path.getsize(out_path) > 1024:
@@ -279,7 +331,12 @@ class _ProxyState:
                 pass
             return out_path
 
-        lk = self.get_lock(key)
+        with self._guard:
+            failed_at = self._failed.get(key)
+            if failed_at is not None and (time.monotonic() - failed_at) < FAILED_TTL_SEC:
+                return None
+
+        lk = self._get_lock(key)
         with lk:
             if os.path.exists(out_path) and os.path.getsize(out_path) > 1024:
                 return out_path
@@ -291,6 +348,13 @@ class _ProxyState:
                 "pad=ceil(iw/2)*2:ceil(ih/2)*2,fps=30"
             )
 
+            hdr_lines = []
+            if cookie_header:
+                hdr_lines.append(f"Cookie: {cookie_header}")
+            if referer:
+                hdr_lines.append(f"Referer: {referer}")
+            hdr_arg = ("\r\n".join(hdr_lines) + "\r\n") if hdr_lines else ""
+
             encoders = []
             if self.nvenc_ok is not False:
                 encoders.append(("nvenc", ["-c:v", "h264_nvenc", "-preset", "p1", "-cq", "28", "-pix_fmt", "yuv420p"]))
@@ -298,8 +362,10 @@ class _ProxyState:
 
             for label, vargs in encoders:
                 try:
-                    cmd = [
-                        self.ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                    cmd = [self.ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
+                    if hdr_arg and url.startswith(("http://", "https://")):
+                        cmd += ["-headers", hdr_arg]
+                    cmd += [
                         "-i", url,
                         "-vf", vf,
                         *vargs,
@@ -319,6 +385,8 @@ class _ProxyState:
                             self.nvenc_ok = True
                         os.replace(tmp_path, out_path)
                         _prune_disk_cache()
+                        with self._guard:
+                            self._failed.pop(key, None)
                         return out_path
                     if label == "nvenc":
                         self.nvenc_ok = False
@@ -331,154 +399,7 @@ class _ProxyState:
                             os.remove(tmp_path)
                         except OSError:
                             pass
+
+            with self._guard:
+                self._failed[key] = time.monotonic()
         return None
-
-
-def _make_handler(state: _ProxyState):
-    class Handler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
-
-        def log_message(self, format, *args):  # noqa: A002
-            return
-
-        def _send_cors(self) -> None:
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Headers", "Range")
-            self.send_header("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges")
-
-        def do_OPTIONS(self):
-            self.send_response(204)
-            self._send_cors()
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-
-        def do_HEAD(self):
-            self._serve(head_only=True)
-
-        def do_GET(self):
-            self._serve(head_only=False)
-
-        def _serve(self, head_only: bool) -> None:
-            parsed = urlparse(self.path)
-            if parsed.path != "/video":
-                self.send_response(404)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-
-            qs = parse_qs(parsed.query)
-            target = (qs.get("url") or [""])[0]
-            if not target.startswith(("http://", "https://")):
-                self.send_response(400)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-
-            mp4_path = state.get_or_transcode(target)
-            if mp4_path is None:
-                # Transparent redirect/fallback to original URL
-                self.send_response(302)
-                self._send_cors()
-                self.send_header("Location", target)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-
-            try:
-                total = os.path.getsize(mp4_path)
-                range_hdr = self.headers.get("Range")
-                start, end = 0, total - 1
-                status = 200
-
-                if range_hdr and range_hdr.startswith("bytes="):
-                    spec = range_hdr[6:].split(",", 1)[0].strip()
-                    p0, p1 = spec.split("-", 1)
-                    if p0:
-                        start = max(0, min(total - 1, int(p0)))
-                    if p1:
-                        end = max(start, min(total - 1, int(p1)))
-                    elif not p0 and p1:
-                        pass
-                    status = 206
-
-                length = end - start + 1
-                self.send_response(status)
-                self._send_cors()
-                self.send_header("Content-Type", "video/mp4")
-                self.send_header("Accept-Ranges", "bytes")
-                if status == 206:
-                    self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
-                self.send_header("Content-Length", str(length))
-                self.end_headers()
-
-                if head_only:
-                    return
-
-                with open(mp4_path, "rb") as f:
-                    f.seek(start)
-                    remaining = length
-                    while remaining > 0:
-                        chunk = f.read(min(65536, remaining))
-                        if not chunk:
-                            break
-                        self.wfile.write(chunk)
-                        remaining -= len(chunk)
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                pass
-            except Exception:
-                try:
-                    self.send_response(500)
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                except Exception:
-                    pass
-
-    return Handler
-
-
-class LocalMediaProxy:
-    """Loopback HTTP proxy that serves locally transcoded 320x320 MP4 videos with Range support."""
-
-    def __init__(self) -> None:
-        self._state = _ProxyState()
-        self._server: Optional[ThreadingHTTPServer] = None
-        self._thread: Optional[threading.Thread] = None
-        self.base_url: str = ""
-
-    def start(self) -> bool:
-        if self._server is not None:
-            return True
-        if not self._state.ffmpeg:
-            return False
-        try:
-            handler = _make_handler(self._state)
-            self._server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-            self._server.daemon_threads = True
-            port = self._server.server_address[1]
-            self.base_url = f"http://127.0.0.1:{port}"
-            self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-            self._thread.start()
-            return True
-        except Exception:
-            self.close()
-            return False
-
-    def video_url(self, original_url: str) -> str:
-        if not self.base_url:
-            return original_url
-        return f"{self.base_url}/video?url={quote(original_url, safe='')}"
-
-    def is_proxy_url(self, url: str) -> bool:
-        return bool(self.base_url and url.startswith(self.base_url))
-
-    def close(self) -> None:
-        srv = self._server
-        self._server = None
-        self.base_url = ""
-        if srv is not None:
-            try:
-                srv.shutdown()
-                srv.server_close()
-            except Exception:
-                pass
-        self._thread = None
