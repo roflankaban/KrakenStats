@@ -21,7 +21,7 @@ from PIL import Image, ImageSequence
 TARGET_MAX = 320
 DISK_CACHE_DIR = os.path.join(tempfile.gettempdir(), "KrakenStats_media_cache")
 MAX_DISK_CACHE_BYTES = 150 * 1024 * 1024  # 150 MB
-MAX_MEM_CACHE_BYTES = 32 * 1024 * 1024    # 32 MB
+MAX_MEM_CACHE_BYTES = 12 * 1024 * 1024    # 12 MB (ample for 320x320 images)
 MAX_TRANSCODE_SOURCE_BYTES = 150 * 1024 * 1024  # 150 MB: skip full transcode for huge videos
 MAX_KRAKEN_GIF_BYTES = 20 * 1024 * 1024         # 20 MB: safely below Kraken Z 24 MB LCD limit
 FAILED_TTL_SEC = 120.0

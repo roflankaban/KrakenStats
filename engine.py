@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from collections import OrderedDict, deque
+import gc
 import io
 import json
 import math
@@ -281,25 +282,38 @@ class NVMLHelper:
 def collect_pc_metrics(
     nvml_helper: Optional[NVMLHelper],
     device: Any = None,
+    needed_keys: Optional[Set[str]] = None,
 ) -> Dict[str, Tuple[float, str]]:
-    """Collect available RAM, GPU, CPU, and optional Kraken cooling metrics."""
+    """Collect available RAM, GPU, CPU, and optional Kraken cooling metrics.
+
+    When ``needed_keys`` is provided, only polls sensors required for that set
+    (returning ``{}`` immediately when empty).
+    """
     vals: Dict[str, Tuple[float, str]] = {}
+    if needed_keys is not None and not needed_keys:
+        return vals
 
-    try:
-        vals["ram"] = get_ram()
-    except Exception:
-        pass
+    if needed_keys is None or "ram" in needed_keys:
+        try:
+            vals["ram"] = get_ram()
+        except Exception:
+            pass
 
-    if nvml_helper is not None:
+    if nvml_helper is not None and (
+        needed_keys is None or bool(needed_keys & {"vram", "gpu", "gpu_temp", "gpu_clock"})
+    ):
         vals.update(nvml_helper.read_gpu_metrics())
 
-    try:
-        c = float(psutil.cpu_percent(interval=None))
-        vals["cpu"] = (c, f"{c:.0f} %")
-    except Exception:
-        pass
+    if needed_keys is None or "cpu" in needed_keys:
+        try:
+            c = float(psutil.cpu_percent(interval=None))
+            vals["cpu"] = (c, f"{c:.0f} %")
+        except Exception:
+            pass
 
-    if device is not None:
+    if device is not None and (
+        needed_keys is None or bool(needed_keys & {"liquid_temp", "pump", "fan"})
+    ):
         try:
             for key, val in device.get_status():
                 if "Liquid temperature" in key:
@@ -312,6 +326,62 @@ def collect_pc_metrics(
             pass
 
     return vals
+
+
+class AppResourceTracker:
+    """Lightweight CPU% and RSS MB tracker for KrakenStats and its child process tree."""
+
+    def __init__(self) -> None:
+        self._me = psutil.Process(os.getpid())
+        self._cpu_count = max(1, psutil.cpu_count(logical=True) or 1)
+        self._procs: Dict[int, psutil.Process] = {self._me.pid: self._me}
+        try:
+            self._me.cpu_percent(interval=None)
+        except Exception:
+            pass
+
+    def sample(self) -> Dict[str, Any]:
+        live_pids: Set[int] = set()
+        app_mb = 0.0
+        child_mb = 0.0
+        cpu_raw = 0.0
+
+        try:
+            children = self._me.children(recursive=True)
+        except Exception:
+            children = []
+
+        for p in [self._me, *children]:
+            try:
+                pid = p.pid
+                live_pids.add(pid)
+                cached = self._procs.get(pid)
+                if cached is None:
+                    cached = p
+                    self._procs[pid] = cached
+                    cached.cpu_percent(interval=None)
+                else:
+                    cpu_raw += float(cached.cpu_percent(interval=None))
+                rss_mb = cached.memory_info().rss / (1024 * 1024)
+                if pid == self._me.pid:
+                    app_mb = rss_mb
+                else:
+                    child_mb += rss_mb
+            except (psutil.NoSuchProcess, psutil.AccessDenied, Exception):
+                continue
+
+        # Prune exited child processes
+        for old_pid in list(self._procs.keys()):
+            if old_pid not in live_pids and old_pid != self._me.pid:
+                self._procs.pop(old_pid, None)
+
+        return {
+            "cpu_pct": max(0.0, cpu_raw / self._cpu_count),
+            "total_mb": app_mb + child_mb,
+            "app_mb": app_mb,
+            "child_mb": child_mb,
+            "proc_count": max(1, len(live_pids)),
+        }
 
 
 def build_blocks_and_lines(
@@ -669,12 +739,15 @@ class WebBrowser:
         self.current_url: Optional[str] = None
 
     def _cache_raw_gif(self, url: str, body: bytes) -> None:
-        if not url or not body or len(body) > 80 * 1024 * 1024:
+        if not url or not body or len(body) > 32 * 1024 * 1024:
             return
         self._gif_raw_cache.pop(url, None)
         self._gif_raw_cache[url] = body
-        while len(self._gif_raw_cache) > 2:
+        while len(self._gif_raw_cache) > 1:
             self._gif_raw_cache.popitem(last=False)
+
+    def clear_raw_gif(self, url: str) -> None:
+        self._gif_raw_cache.pop(url, None)
 
     def get_gif_bytes(self, url: str) -> Optional[bytes]:
         if not url:
@@ -817,6 +890,15 @@ class WebBrowser:
                 "--mute-audio",
                 "--disable-background-timer-throttling",
                 "--disable-renderer-backgrounding",
+                "--disable-extensions",
+                "--disable-sync",
+                "--disable-default-apps",
+                "--disable-component-update",
+                "--disable-background-networking",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints",
+                "--disk-cache-size=16777216",
             ]
             for channel in ("chrome", "msedge"):
                 try:
@@ -898,6 +980,8 @@ class WebBrowser:
         self.browser = None
         self.pw = None
         self.current_url = None
+        self._gif_raw_cache.clear()
+        gc.collect()
 
 
 class WebCaptureWorker(threading.Thread):
@@ -991,6 +1075,7 @@ class WebCaptureWorker(threading.Thread):
                     if key not in skip_native_keys:
                         raw_gif = wb.get_gif_bytes(gif_url)
                         prepared = prepare_kraken_gif(raw_gif, url=gif_url, orientation_deg=deg) if raw_gif else None
+                        wb.clear_raw_gif(gif_url)
                         if prepared is not None:
                             kgif_bytes, preview_img = prepared
                             active_native_key = key
@@ -1066,6 +1151,7 @@ class StatsEngine(threading.Thread):
         on_status: Callable[[str], None],
         on_stop: Callable[[], None],
         on_preview: Optional[Callable[[Image.Image], None]] = None,
+        ui_visible: Optional[Callable[[], bool]] = None,
     ) -> None:
         super().__init__(daemon=True)
         self.settings = settings
@@ -1077,6 +1163,7 @@ class StatsEngine(threading.Thread):
         self.on_status = on_status
         self.on_stop = on_stop
         self.on_preview = on_preview
+        self._ui_visible = ui_visible or (lambda: True)
         self.device = None
         self._web_worker: Optional[WebCaptureWorker] = None
         self._fast_lcd: Optional[FastKrakenLCD] = None
@@ -1117,9 +1204,17 @@ class StatsEngine(threading.Thread):
                 self.on_status("Зупинено.")
                 self.on_stop()
 
-    def _collect(self) -> Tuple[List[Tuple[str, str, float]], List[str], Dict[str, Tuple[float, str]]]:
+    def _collect(
+        self, mode: str = "metrics"
+    ) -> Tuple[List[Tuple[str, str, float]], List[str], Dict[str, Tuple[float, str]]]:
         keys = [k for k in self.settings.get("visible", DEFAULTS["visible"]) if k in METRICS]
-        vals = collect_pc_metrics(self.nvml_helper, device=self.device)
+        if self._ui_visible():
+            needed: Optional[Set[str]] = None
+        elif mode == "clock":
+            needed = set()
+        else:
+            needed = set(keys)
+        vals = collect_pc_metrics(self.nvml_helper, device=self.device, needed_keys=needed)
         blocks, lines = build_blocks_and_lines(keys, vals)
         return blocks, lines, vals
 
@@ -1177,7 +1272,7 @@ class StatsEngine(threading.Thread):
 
         def push_preview(frame: Image.Image) -> None:
             nonlocal last_preview_ts
-            if self.on_preview is None:
+            if self.on_preview is None or not self._ui_visible():
                 return
             now = time.perf_counter()
             if now - last_preview_ts >= 1.0 / 15.0:
@@ -1230,11 +1325,12 @@ class StatsEngine(threading.Thread):
                         item = self._web_worker.take_frame(timeout=0.10)
                         if item is None:
                             apply_brightness_if_needed()
-                            now_t = time.perf_counter()
-                            if now_t - last_telemetry_ts >= 2.5:
-                                last_telemetry_ts = now_t
-                                _, lines, vals = self._collect()
-                                self.on_telemetry(vals, lines, meta)
+                            if self._ui_visible():
+                                now_t = time.perf_counter()
+                                if now_t - last_telemetry_ts >= 2.5:
+                                    last_telemetry_ts = now_t
+                                    _, lines, vals = self._collect(mode="web")
+                                    self.on_telemetry(vals, lines, meta)
                             continue
                         w_img, w_encoded, status_msg, w_deg = item
 
@@ -1303,12 +1399,13 @@ class StatsEngine(threading.Thread):
                                 self.on_telemetry(vals, lines, meta)
                                 last_telemetry_ts = now_s
 
-                        # Throttle PC/HID telemetry polling to every 2.5s during web streaming
-                        now_t = time.perf_counter()
-                        if now_t - last_telemetry_ts >= 2.5:
-                            last_telemetry_ts = now_t
-                            _, lines, vals = self._collect()
-                            self.on_telemetry(vals, lines, meta)
+                        # Throttle PC/HID telemetry polling to every 2.5s only while UI is visible
+                        if self._ui_visible():
+                            now_t = time.perf_counter()
+                            if now_t - last_telemetry_ts >= 2.5:
+                                last_telemetry_ts = now_t
+                                _, lines, vals = self._collect(mode="web")
+                                self.on_telemetry(vals, lines, meta)
 
                         web_fps = float(self.settings.get("web_fps", 0.0))
                         if web_fps > 0.0:
@@ -1323,8 +1420,9 @@ class StatsEngine(threading.Thread):
                         self._web_worker = None
                         last_rgb0 = None
                         fps_times.clear()
+                        gc.collect()
 
-                    blocks, lines, vals = self._collect()
+                    blocks, lines, vals = self._collect(mode=mode)
                     theme = get_theme(self.settings.get("theme", DEFAULT_THEME_KEY))
                     lcd_style = self.settings.get("lcd_style", "expressive")
 
@@ -1353,7 +1451,8 @@ class StatsEngine(threading.Thread):
 
                     send_frame(img, deg)
                     push_preview(img)
-                    self.on_telemetry(vals, lines, meta)
+                    if self._ui_visible():
+                        self.on_telemetry(vals, lines, meta)
                     last_telemetry_ts = time.perf_counter()
                 except OSError as e:
                     self.on_status(f"Помилка запису на екран: {e}")

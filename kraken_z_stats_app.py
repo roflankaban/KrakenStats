@@ -10,6 +10,7 @@ Kraken Stats — Professional Material 3 Expressive Studio for NZXT Kraken Z (32
 
 from __future__ import annotations
 
+import gc
 import os
 import subprocess
 import sys
@@ -32,6 +33,7 @@ from engine import (
     PREVIEW_PATH,
     SETTINGS_FILE,
     NVMLHelper,
+    AppResourceTracker,
     StatsEngine,
     build_blocks_and_lines,
     collect_pc_metrics,
@@ -331,6 +333,10 @@ class App:
         self._restore_override_needed = False
         self._last_bri_push_ts = 0.0
         self._pv_dp = 188
+        self._res_tracker = AppResourceTracker()
+        self._last_res: Dict[str, Any] = {}
+        self._ui_visible = True
+        self._has_engine_preview = False
 
         # Track themed tk widgets for instant hot-swapping
         self._bg_frames: List[Tuple[tk.Widget, str]] = []
@@ -362,6 +368,7 @@ class App:
         self.root.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
         self.root.configure(bg=self.theme["outline_variant"])
         self.root.bind("<Map>", self._on_map)
+        self.root.bind("<Unmap>", self._on_unmap)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
         # Tk variables
@@ -399,17 +406,21 @@ class App:
 
         # Initial telemetry & preview draw
         self._poll_local_telemetry()
+        self._poll_app_resources()
         self._render_local_preview()
         self._update_preset_highlight()
         self._update_diag_labels()
 
         # Start preview file watcher & single-instance wake poll
-        self.root.after(900, self._preview_tick)
+        self.root.after(1200, self._preview_tick)
         if self._show_event:
-            self.root.after(250, self._check_wake_event)
+            self.root.after(400, self._check_wake_event)
 
         if auto_close_after:
             self.root.after(auto_close_after, self.quit)
+
+    def _is_ui_visible(self) -> bool:
+        return bool(self._ui_visible and not self._closing)
 
     def _check_wake_event(self) -> None:
         if self._closing or not self._show_event:
@@ -421,7 +432,7 @@ class App:
                 self._show()
         except Exception:
             pass
-        self.root.after(250, self._check_wake_event)
+        self.root.after(400, self._check_wake_event)
 
     # ------------------------------------------------------------------
     # Theme registration helpers
@@ -742,10 +753,10 @@ class App:
 
         # Sparkline graph
         self.sparkline = self._reg_widget(
-            M3Sparkline(tb, self.theme, ui, height_dp=84, outer_bg=self.theme["surface_container"]),
+            M3Sparkline(tb, self.theme, ui, height_dp=70, outer_bg=self.theme["surface_container"]),
             "surface_container",
         )
-        self.sparkline.pack(fill="x", pady=(0, ui.dp(8)))
+        self.sparkline.pack(fill="x", pady=(0, ui.dp(7)))
 
         # Compact cooling strip
         self.cooling_lbl = self._reg_label(
@@ -754,6 +765,14 @@ class App:
             bg_role="surface_container", fg_role="on_surface_variant",
         )
         self.cooling_lbl.pack(anchor="w")
+
+        # App own resource footprint readout
+        self.app_res_lbl = self._reg_label(
+            tb, "Програма: CPU —  ·  RAM —",
+            font_px=9.8,
+            bg_role="surface_container", fg_role="outline",
+        )
+        self.app_res_lbl.pack(anchor="w", pady=(ui.dp(3), 0))
 
     # ------------------------------------------------------------------
     # Right Column — 3-Tab Expressive Studio
@@ -1350,11 +1369,12 @@ class App:
             ("kraken", "Статус Kraken Z"),
             ("gpu", "Відеокарта NVIDIA (NVML)"),
             ("web", "Веб-рендерер Playwright"),
+            ("app_res", "Ресурси Kraken Stats"),
             ("cfg", "Файл налаштувань"),
         ]
         for key, label_text in rows_info:
             row = tk.Frame(db, bg=self.theme["surface_container"], bd=0)
-            row.pack(fill="x", pady=ui.dp(6))
+            row.pack(fill="x", pady=ui.dp(5))
             self._reg_frame(row, "surface_container")
             self._reg_label(row, label_text, font_px=11.5, bg_role="surface_container", fg_role="on_surface_variant").pack(side="left")
             val_lbl = self._reg_label(row, "—", font_px=11.2, weight="bold", bg_role="surface_container", fg_role="on_surface")
@@ -1399,18 +1419,40 @@ class App:
         self.root.geometry(f"+{x}+{y}")
 
     def _minimize(self) -> None:
+        self._ui_visible = False
         if self.tray is not None:
             self.root.withdraw()
+            gc.collect()
         else:
             self._restore_override_needed = True
             self.root.overrideredirect(False)
             self.root.iconify()
 
-    def _on_map(self, _e=None) -> None:
+    def _on_unmap(self, e=None) -> None:
+        if e is not None and e.widget is self.root:
+            self._ui_visible = False
+
+    def _on_map(self, e=None) -> None:
+        if e is not None and e.widget is not self.root:
+            return
         if self._restore_override_needed and self.root.state() == "normal":
             self._restore_override_needed = False
             self.root.overrideredirect(True)
             _apply_win11_rounded_corners(self.root)
+        if self.root.state() == "normal" and not self._ui_visible:
+            self._ui_visible = True
+            self._refresh_on_restore()
+
+    def _refresh_on_restore(self) -> None:
+        if self._closing:
+            return
+        self._update_app_resources_once()
+        if self._last_vals:
+            self._update_telemetry_ui(self._last_vals, connected=self._kraken_connected)
+        if self.engine and self.engine.is_alive():
+            self.engine.trigger_refresh()
+        else:
+            self._render_local_preview()
 
     # ------------------------------------------------------------------
     # Live Theme Hot-Swapping
@@ -1504,6 +1546,9 @@ class App:
 
     def _on_engine_preview(self, img: Image.Image) -> None:
         """Thread-safe latest-frame preview slot so high-FPS streams never flood Tk."""
+        self._has_engine_preview = True
+        if not self._is_ui_visible():
+            return
         with self._pending_preview_lock:
             self._pending_preview = img
             need_schedule = not self._preview_drain_scheduled
@@ -1553,7 +1598,7 @@ class App:
     def _preview_tick(self) -> None:
         if self._closing:
             return
-        if self.engine and self.engine.is_alive():
+        if self._is_ui_visible() and not self._has_engine_preview and self.engine and self.engine.is_alive():
             try:
                 if os.path.exists(PREVIEW_PATH):
                     mtime = os.path.getmtime(PREVIEW_PATH)
@@ -1563,7 +1608,37 @@ class App:
                         self._display_preview_image(img)
             except Exception:
                 pass
-        self.root.after(900, self._preview_tick)
+        self.root.after(3000, self._preview_tick)
+
+    def _update_app_resources_once(self) -> None:
+        if not self._is_ui_visible():
+            return
+        try:
+            stats = self._res_tracker.sample()
+        except Exception:
+            return
+        self._last_res = stats
+        cpu = stats["cpu_pct"]
+        tot = stats["total_mb"]
+        ch = stats["child_mb"]
+        np = stats["proc_count"]
+        if ch >= 1.0:
+            self.app_res_lbl.configure(text=f"Програма: CPU {cpu:.1f}%  ·  RAM {tot:.0f} МБ (+Web)")
+            self.diag_vals["app_res"].configure(
+                text=f"CPU {cpu:.1f}% · {tot:.0f} МБ (Web {ch:.0f} МБ · {np} пр.)"
+            )
+        else:
+            self.app_res_lbl.configure(text=f"Програма: CPU {cpu:.1f}%  ·  RAM {tot:.0f} МБ")
+            self.diag_vals["app_res"].configure(text=f"CPU {cpu:.1f}% · {tot:.0f} МБ (1 пр.)")
+
+    def _poll_app_resources(self) -> None:
+        if self._closing:
+            return
+        if self._is_ui_visible():
+            self._update_app_resources_once()
+            self.root.after(2000, self._poll_app_resources)
+        else:
+            self.root.after(3000, self._poll_app_resources)
 
     # ------------------------------------------------------------------
     # Local Telemetry Polling (when engine is stopped)
@@ -1571,6 +1646,9 @@ class App:
 
     def _poll_local_telemetry(self) -> None:
         if self._closing:
+            return
+        if not self._is_ui_visible():
+            self.root.after(2500, self._poll_local_telemetry)
             return
         running = self.engine is not None and self.engine.is_alive()
         if not running and not self._polling_busy:
@@ -1594,7 +1672,7 @@ class App:
         if self._closing:
             return
         self._update_telemetry_ui(vals, connected=False)
-        if not (self.engine and self.engine.is_alive()):
+        if self._is_ui_visible() and not (self.engine and self.engine.is_alive()):
             if self.settings.get("mode") == "carousel":
                 self._local_slide_idx += 1
             self._render_local_preview()
@@ -1602,6 +1680,8 @@ class App:
     def _update_telemetry_ui(self, vals: Dict[str, Tuple[float, str]], connected: bool) -> None:
         self._last_vals = vals
         self._kraken_connected = connected
+        if not self._is_ui_visible():
+            return
 
         # KPI Tiles
         if "ram" in vals:
@@ -1865,6 +1945,7 @@ class App:
             self._start_engine()
 
     def _start_engine(self) -> None:
+        self._has_engine_preview = False
         self.engine = StatsEngine(
             self.settings,
             nvml_helper=self.nvml,
@@ -1872,6 +1953,7 @@ class App:
             on_status=lambda s: self.root.after(0, self._set_status, s),
             on_stop=lambda: self.root.after(0, self._on_engine_stopped),
             on_preview=self._on_engine_preview,
+            ui_visible=self._is_ui_visible,
         )
         self.btn_toggle.configure_state(text="Зупинити", kind="danger", icon="stop", radius_dp=14)
         self.engine.start()
@@ -1926,10 +2008,14 @@ class App:
         _apply_win11_rounded_corners(self.root)
         _enable_taskbar_icon(self.root)
         _bring_to_front(self.root)
+        self._ui_visible = True
+        self._refresh_on_restore()
 
     def _on_close(self) -> None:
         if self.settings.get("minimize_to_tray", True) and self.tray is not None:
+            self._ui_visible = False
             self.root.withdraw()
+            gc.collect()
             return
         self.quit()
 
@@ -1959,8 +2045,11 @@ class App:
     def run(self, start_minimized: bool = False, start_engine: bool = True) -> None:
         self._build_tray()
         if start_minimized and self.tray is not None:
+            self._ui_visible = False
             self.root.withdraw()
+            gc.collect()
         else:
+            self._ui_visible = True
             self.root.after(80, lambda: (_enable_taskbar_icon(self.root), _bring_to_front(self.root)))
         if start_engine:
             self._start_engine()
