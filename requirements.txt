@@ -1,3 +1,4 @@
+# Runtime dependencies
 Pillow
 psutil
 nvidia-ml-py
@@ -6,4 +7,6 @@ winusbcdc
 libusb-package
 pystray
 playwright
+
+# Packaging (optional, used by build_exe.ps1)
 pyinstaller
