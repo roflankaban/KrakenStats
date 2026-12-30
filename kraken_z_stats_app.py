@@ -117,6 +117,19 @@ def _top_hwnd(root: tk.Misc) -> int:
     return int(ctypes.windll.user32.GetParent(wid) or wid)
 
 
+def _trim_working_set() -> None:
+    """Release unused Python/Tk working-set memory pages when hidden to system tray."""
+    gc.collect()
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            k32 = ctypes.windll.kernel32
+            k32.SetProcessWorkingSetSize(k32.GetCurrentProcess(), -1, -1)
+        except Exception:
+            pass
+
+
 def _enable_taskbar_icon(root: tk.Misc) -> None:
     """Show frameless overrideredirect(True) window in Windows Taskbar and Alt-Tab."""
     try:
@@ -713,7 +726,7 @@ class App:
 
         # ── Card 2: Live Telemetry & Sparkline ──
         tel_card = self._reg_card(
-            parent, outer_role="surface", radius=24, pad_x=14, pad_y=12,
+            parent, outer_role="surface", radius=24, pad_x=14, pad_y=10,
             role="surface_container", border=True, fill_height=True,
         )
         tel_card.pack(fill="both", expand=True)
@@ -753,10 +766,10 @@ class App:
 
         # Sparkline graph
         self.sparkline = self._reg_widget(
-            M3Sparkline(tb, self.theme, ui, height_dp=70, outer_bg=self.theme["surface_container"]),
+            M3Sparkline(tb, self.theme, ui, height_dp=64, outer_bg=self.theme["surface_container"]),
             "surface_container",
         )
-        self.sparkline.pack(fill="x", pady=(0, ui.dp(7)))
+        self.sparkline.pack(fill="x", pady=(0, ui.dp(6)))
 
         # Compact cooling strip
         self.cooling_lbl = self._reg_label(
@@ -1422,7 +1435,7 @@ class App:
         self._ui_visible = False
         if self.tray is not None:
             self.root.withdraw()
-            gc.collect()
+            _trim_working_set()
         else:
             self._restore_override_needed = True
             self.root.overrideredirect(False)
@@ -2015,7 +2028,7 @@ class App:
         if self.settings.get("minimize_to_tray", True) and self.tray is not None:
             self._ui_visible = False
             self.root.withdraw()
-            gc.collect()
+            _trim_working_set()
             return
         self.quit()
 
@@ -2047,7 +2060,7 @@ class App:
         if start_minimized and self.tray is not None:
             self._ui_visible = False
             self.root.withdraw()
-            gc.collect()
+            _trim_working_set()
         else:
             self._ui_visible = True
             self.root.after(80, lambda: (_enable_taskbar_icon(self.root), _bring_to_front(self.root)))

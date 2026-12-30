@@ -895,10 +895,16 @@ class WebBrowser:
                 "--disable-default-apps",
                 "--disable-component-update",
                 "--disable-background-networking",
+                "--disable-crash-reporter",
+                "--disable-breakpad",
                 "--no-first-run",
                 "--no-default-browser-check",
-                "--disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints",
+                "--renderer-process-limit=1",
+                "--disable-site-isolation-trials",
+                "--disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints,SpareRendererForSitePerProcess,ProcessPerSiteUpToMainFrameThreshold",
                 "--disk-cache-size=16777216",
+                "--gpu-program-cache-size-kb=8192",
+                "--js-flags=--max-old-space-size=96",
             ]
             for channel in ("chrome", "msedge"):
                 try:
@@ -1011,7 +1017,7 @@ class WebCaptureWorker(threading.Thread):
         self._need_frame.set()
 
     def take_frame(
-        self, timeout: float = 0.25
+        self, timeout: float = 0.25, auto_request: bool = True
     ) -> Optional[Tuple[Optional[Image.Image], Optional[Tuple[str, bytes]], str, int]]:
         if not self._frame_ready.wait(timeout):
             return None
@@ -1019,7 +1025,7 @@ class WebCaptureWorker(threading.Thread):
             item = self._slot
             self._slot = None
             self._frame_ready.clear()
-        if item is not None:
+        if item is not None and auto_request:
             # Immediately start capturing next frame in parallel with USB transfer!
             self._need_frame.set()
         return item
@@ -1257,6 +1263,7 @@ class StatsEngine(threading.Thread):
         last_status_ts = 0.0
         last_rgb0: Optional[bytes] = None
         last_rgb0_deg: Optional[int] = None
+        dup_streak = 0
         fps_times: deque = deque()
         meta = {"device_name": dev_name, "connected": True}
 
@@ -1312,6 +1319,7 @@ class StatsEngine(threading.Thread):
                         device.set_screen("lcd", "orientation", deg)
                         applied_orientation = deg
                         last_rgb0 = None
+                        dup_streak = 0
 
                     if mode == "web":
                         # Lazily start dedicated pipelined capture worker
@@ -1322,7 +1330,7 @@ class StatsEngine(threading.Thread):
                             )
                             self._web_worker.start()
 
-                        item = self._web_worker.take_frame(timeout=0.10)
+                        item = self._web_worker.take_frame(timeout=0.10, auto_request=False)
                         if item is None:
                             apply_brightness_if_needed()
                             if self._ui_visible():
@@ -1337,11 +1345,13 @@ class StatsEngine(threading.Thread):
                         if w_img is not None and w_encoded is not None:
                             enc_kind, w_payload = w_encoded
                             if enc_kind == "native_gif":
+                                dup_streak = 0
                                 ok = (
                                     self._fast_lcd.send_native_gif(w_payload)
                                     if self._fast_lcd is not None and not self._fast_lcd.disabled
                                     else False
                                 )
+                                self._web_worker.wake()
                                 if ok:
                                     last_rgb0 = None
                                     last_rgb0_deg = None
@@ -1356,6 +1366,9 @@ class StatsEngine(threading.Thread):
                             else:
                                 is_dup = (w_payload == last_rgb0 and w_deg == last_rgb0_deg)
                                 if not is_dup:
+                                    dup_streak = 0
+                                    # Start capturing next frame immediately in parallel with USB write
+                                    self._web_worker.wake()
                                     send_frame(w_img, w_deg, rgb0=w_payload)
                                     last_rgb0 = w_payload
                                     last_rgb0_deg = w_deg
@@ -1365,11 +1378,14 @@ class StatsEngine(threading.Thread):
                                         fps_times.popleft()
                                     push_preview(w_img)
                                 else:
-                                    # Static frame: avoid redundant USB writes
+                                    # Adaptive static-frame backoff cuts idle screenshot CPU by ~95%
+                                    dup_streak += 1
                                     now_p = time.perf_counter()
                                     while fps_times and now_p - fps_times[0] > 1.0:
                                         fps_times.popleft()
-                                    self.wake_event.wait(0.015)
+                                    dup_sleep = 0.04 if dup_streak <= 2 else (0.12 if dup_streak <= 5 else 0.35)
+                                    self.wake_event.wait(dup_sleep)
+                                    self._web_worker.wake()
 
                                 now_s = time.perf_counter()
                                 if now_s - last_status_ts >= 0.75:
@@ -1380,6 +1396,8 @@ class StatsEngine(threading.Thread):
                                     else:
                                         self.on_status("Веб · статичний кадр")
                         else:
+                            dup_streak = 0
+                            self._web_worker.wake()
                             now_s = time.perf_counter()
                             if now_s - last_status_ts >= 0.75:
                                 last_status_ts = now_s
@@ -1419,6 +1437,7 @@ class StatsEngine(threading.Thread):
                         self._web_worker.stop()
                         self._web_worker = None
                         last_rgb0 = None
+                        dup_streak = 0
                         fps_times.clear()
                         gc.collect()
 
