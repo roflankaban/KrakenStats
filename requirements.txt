@@ -1,0 +1,9 @@
+Pillow
+psutil
+nvidia-ml-py
+liquidctl
+winusbcdc
+libusb-package
+pystray
+playwright
+pyinstaller

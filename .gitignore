@@ -1,0 +1,17 @@
+# Compiled binaries & PyInstaller artifacts
+KrakenStats.exe
+_internal/
+_dist_build/
+_build_tmp/
+build/
+dist/
+*.spec
+apply_update.ps1
+
+# Python cache & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.log
