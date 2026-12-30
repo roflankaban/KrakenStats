@@ -522,7 +522,7 @@ class VideoDownscaler:
                         cmd,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
-                        timeout=25,
+                        timeout=60,
                         creationflags=_FFMPEG_FLAGS,
                     )
                     if res.returncode == 0 and os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 1024:
