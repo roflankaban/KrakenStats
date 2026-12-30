@@ -16,7 +16,7 @@ import time
 from typing import Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
-from PIL import Image, ImageSequence
+from PIL import Image, ImageEnhance, ImageFilter, ImageOps, ImageSequence
 
 TARGET_MAX = 320
 DISK_CACHE_DIR = os.path.join(tempfile.gettempdir(), "KrakenStats_media_cache")
@@ -278,6 +278,19 @@ def downscale_image_bytes(
     return result
 
 
+def _make_ambient_preview(frame_rgb: Image.Image) -> Image.Image:
+    """Create a 320x320 borderless blurred preview matching the slideshow triptych style."""
+    if frame_rgb.size == (TARGET_MAX, TARGET_MAX):
+        return frame_rgb.copy()
+    bg = ImageOps.fit(frame_rgb, (TARGET_MAX, TARGET_MAX), method=Image.BILINEAR)
+    bg = bg.filter(ImageFilter.GaussianBlur(radius=8))
+    bg = ImageEnhance.Brightness(bg).enhance(0.8)
+    fg = frame_rgb.copy()
+    fg.thumbnail((TARGET_MAX, TARGET_MAX), Image.BILINEAR)
+    bg.paste(fg, ((TARGET_MAX - fg.width) // 2, (TARGET_MAX - fg.height) // 2))
+    return bg
+
+
 def prepare_kraken_gif(
     data: bytes,
     url: str = "",
@@ -286,6 +299,7 @@ def prepare_kraken_gif(
 ) -> Optional[Tuple[bytes, Image.Image]]:
     """Prepare a native Kraken Z 320x320 animated GIF89a (<=20 MB, disk-cached) + studio preview image.
 
+    Renders rectangular media with a borderless blurred ambient fill matching the slideshow layout.
     Supports both raw animated ``.gif`` bytes and short ``isGifVideo`` MP4 clips.
     """
     if not data:
@@ -306,18 +320,13 @@ def prepare_kraken_gif(
                 im.seek(0)
                 src_size = im.size
                 is_interlaced = bool(im.info.get("interlace"))
-                frame0 = im.convert("RGB")
-                frame0.thumbnail((TARGET_MAX, TARGET_MAX), Image.BILINEAR)
-                preview_img = Image.new("RGB", (TARGET_MAX, TARGET_MAX), (0, 0, 0))
-                px = (TARGET_MAX - frame0.width) // 2
-                py = (TARGET_MAX - frame0.height) // 2
-                preview_img.paste(frame0, (px, py))
+                preview_img = _make_ambient_preview(im.convert("RGB"))
         except Exception:
             return None
 
     deg = int(orientation_deg) % 360
     cache_path = (
-        os.path.join(DISK_CACHE_DIR, f"kgif_{_url_hash(f'{url}|{deg}')}.gif")
+        os.path.join(DISK_CACHE_DIR, f"kgif2_{_url_hash(f'{url}|{deg}')}.gif")
         if url
         else ""
     )
@@ -330,10 +339,7 @@ def prepare_kraken_gif(
                     cached_bytes = f.read()
                 if preview_img is None:
                     with Image.open(io.BytesIO(cached_bytes)) as cm:
-                        fr = cm.convert("RGB")
-                        fr.thumbnail((TARGET_MAX, TARGET_MAX), Image.BILINEAR)
-                        preview_img = Image.new("RGB", (TARGET_MAX, TARGET_MAX), (0, 0, 0))
-                        preview_img.paste(fr, ((TARGET_MAX - fr.width) // 2, (TARGET_MAX - fr.height) // 2))
+                        preview_img = _make_ambient_preview(cm.convert("RGB"))
                 return cached_bytes, preview_img
         except Exception:
             pass
@@ -373,15 +379,23 @@ def prepare_kraken_gif(
 
     passes = [
         (
-            f"scale={TARGET_MAX}:{TARGET_MAX}:force_original_aspect_ratio=decrease:flags=fast_bilinear,"
-            f"pad={TARGET_MAX}:{TARGET_MAX}:(ow-iw)/2:(oh-ih)/2:black{rot},"
-            "split[s0][s1];[s0]palettegen=max_colors=192:reserve_transparent=0[p];"
+            "[0:v]split=2[bg][fg];"
+            f"[bg]scale={TARGET_MAX}:{TARGET_MAX}:force_original_aspect_ratio=increase:flags=fast_bilinear,"
+            f"crop={TARGET_MAX}:{TARGET_MAX},format=rgb24,boxblur=10:2,"
+            "lutrgb=r=val*0.8:g=val*0.8:b=val*0.8[bgf];"
+            f"[fg]scale={TARGET_MAX}:{TARGET_MAX}:force_original_aspect_ratio=decrease:flags=fast_bilinear[fgf];"
+            f"[bgf][fgf]overlay=(W-w)/2:(H-h)/2{rot},split[s0][s1];"
+            "[s0]palettegen=max_colors=192:reserve_transparent=0[p];"
             "[s1][p]paletteuse=dither=bayer:bayer_scale=3"
         ),
         (
-            f"scale={TARGET_MAX}:{TARGET_MAX}:force_original_aspect_ratio=decrease:flags=fast_bilinear,"
-            f"pad={TARGET_MAX}:{TARGET_MAX}:(ow-iw)/2:(oh-ih)/2:black{rot},fps=15,"
-            "split[s0][s1];[s0]palettegen=max_colors=96:reserve_transparent=0[p];"
+            "[0:v]fps=15,split=2[bg][fg];"
+            f"[bg]scale={TARGET_MAX}:{TARGET_MAX}:force_original_aspect_ratio=increase:flags=fast_bilinear,"
+            f"crop={TARGET_MAX}:{TARGET_MAX},format=rgb24,boxblur=10:2,"
+            "lutrgb=r=val*0.8:g=val*0.8:b=val*0.8[bgf];"
+            f"[fg]scale={TARGET_MAX}:{TARGET_MAX}:force_original_aspect_ratio=decrease:flags=fast_bilinear[fgf];"
+            f"[bgf][fgf]overlay=(W-w)/2:(H-h)/2{rot},split[s0][s1];"
+            "[s0]palettegen=max_colors=96:reserve_transparent=0[p];"
             "[s1][p]paletteuse=dither=bayer:bayer_scale=3"
         ),
     ]
@@ -389,17 +403,18 @@ def prepare_kraken_gif(
     try:
         with open(tmp_in, "wb") as f:
             f.write(data)
-        for vf in passes:
+        for fc in passes:
             cmd = [
                 ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
                 "-threads", "2",
                 "-filter_threads", "1",
+                "-filter_complex_threads", "1",
                 "-i", tmp_in,
             ]
             if not is_raw_gif:
                 cmd += ["-t", "25", "-an"]
             cmd += [
-                "-vf", vf,
+                "-filter_complex", fc,
                 "-loop", "0",
                 tmp_out,
             ]
@@ -417,10 +432,7 @@ def prepare_kraken_gif(
                         out_bytes = f.read()
                     if preview_img is None:
                         with Image.open(io.BytesIO(out_bytes)) as om:
-                            fr = om.convert("RGB")
-                            fr.thumbnail((TARGET_MAX, TARGET_MAX), Image.BILINEAR)
-                            preview_img = Image.new("RGB", (TARGET_MAX, TARGET_MAX), (0, 0, 0))
-                            preview_img.paste(fr, ((TARGET_MAX - fr.width) // 2, (TARGET_MAX - fr.height) // 2))
+                            preview_img = _make_ambient_preview(om.convert("RGB"))
                     if cache_path:
                         try:
                             os.replace(tmp_out, cache_path)
