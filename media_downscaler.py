@@ -282,27 +282,38 @@ def prepare_kraken_gif(
     data: bytes,
     url: str = "",
     orientation_deg: int = 0,
+    source_kind: str = "gif",
 ) -> Optional[Tuple[bytes, Image.Image]]:
-    """Prepare a native Kraken Z 320x320 animated GIF89a (<=20 MB, disk-cached) + studio preview image."""
+    """Prepare a native Kraken Z 320x320 animated GIF89a (<=20 MB, disk-cached) + studio preview image.
+
+    Supports both raw animated ``.gif`` bytes and short ``isGifVideo`` MP4 clips.
+    """
     if not data:
         return None
-    try:
-        with Image.open(io.BytesIO(data)) as im:
-            try:
-                im.seek(1)  # confirm animated (>= 2 frames)
-            except EOFError:
-                return None  # static 1-frame GIF -> let RGB0 display it cleanly
-            im.seek(0)
-            src_size = im.size
-            is_interlaced = bool(im.info.get("interlace"))
-            frame0 = im.convert("RGB")
-            frame0.thumbnail((TARGET_MAX, TARGET_MAX), Image.BILINEAR)
-            preview_img = Image.new("RGB", (TARGET_MAX, TARGET_MAX), (0, 0, 0))
-            px = (TARGET_MAX - frame0.width) // 2
-            py = (TARGET_MAX - frame0.height) // 2
-            preview_img.paste(frame0, (px, py))
-    except Exception:
-        return None
+
+    is_raw_gif = source_kind != "video" and data[:6] in (b"GIF87a", b"GIF89a")
+    src_size = (0, 0)
+    is_interlaced = False
+    preview_img: Optional[Image.Image] = None
+
+    if is_raw_gif:
+        try:
+            with Image.open(io.BytesIO(data)) as im:
+                try:
+                    im.seek(1)  # confirm animated (>= 2 frames)
+                except EOFError:
+                    return None  # static 1-frame GIF -> let RGB0 display it cleanly
+                im.seek(0)
+                src_size = im.size
+                is_interlaced = bool(im.info.get("interlace"))
+                frame0 = im.convert("RGB")
+                frame0.thumbnail((TARGET_MAX, TARGET_MAX), Image.BILINEAR)
+                preview_img = Image.new("RGB", (TARGET_MAX, TARGET_MAX), (0, 0, 0))
+                px = (TARGET_MAX - frame0.width) // 2
+                py = (TARGET_MAX - frame0.height) // 2
+                preview_img.paste(frame0, (px, py))
+        except Exception:
+            return None
 
     deg = int(orientation_deg) % 360
     cache_path = (
@@ -316,13 +327,22 @@ def prepare_kraken_gif(
             if 1024 < sz <= MAX_KRAKEN_GIF_BYTES:
                 os.utime(cache_path, None)
                 with open(cache_path, "rb") as f:
-                    return f.read(), preview_img
-        except OSError:
+                    cached_bytes = f.read()
+                if preview_img is None:
+                    with Image.open(io.BytesIO(cached_bytes)) as cm:
+                        fr = cm.convert("RGB")
+                        fr.thumbnail((TARGET_MAX, TARGET_MAX), Image.BILINEAR)
+                        preview_img = Image.new("RGB", (TARGET_MAX, TARGET_MAX), (0, 0, 0))
+                        preview_img.paste(fr, ((TARGET_MAX - fr.width) // 2, (TARGET_MAX - fr.height) // 2))
+                return cached_bytes, preview_img
+        except Exception:
             pass
 
     # Fast-path: already 320x320, unrotated, non-interlaced, looping GIF89a within size limit
     if (
-        src_size == (TARGET_MAX, TARGET_MAX)
+        is_raw_gif
+        and preview_img is not None
+        and src_size == (TARGET_MAX, TARGET_MAX)
         and deg == 0
         and len(data) <= MAX_KRAKEN_GIF_BYTES
         and not is_interlaced
@@ -347,7 +367,8 @@ def prepare_kraken_gif(
     _ensure_cache_dir()
     tid = threading.get_ident()
     h = hashlib.sha1(data[:2048] + str(len(data)).encode()).hexdigest()[:16]
-    tmp_in = os.path.join(DISK_CACHE_DIR, f"_kgif_in_{h}_{tid}.gif")
+    in_ext = ".gif" if is_raw_gif else ".mp4"
+    tmp_in = os.path.join(DISK_CACHE_DIR, f"_kgif_in_{h}_{tid}{in_ext}")
     tmp_out = os.path.join(DISK_CACHE_DIR, f"_kgif_out_{h}_{tid}.gif")
 
     passes = [
@@ -374,6 +395,10 @@ def prepare_kraken_gif(
                 "-threads", "2",
                 "-filter_threads", "1",
                 "-i", tmp_in,
+            ]
+            if not is_raw_gif:
+                cmd += ["-t", "25", "-an"]
+            cmd += [
                 "-vf", vf,
                 "-loop", "0",
                 tmp_out,
@@ -390,6 +415,12 @@ def prepare_kraken_gif(
                 if 1024 < sz <= MAX_KRAKEN_GIF_BYTES:
                     with open(tmp_out, "rb") as f:
                         out_bytes = f.read()
+                    if preview_img is None:
+                        with Image.open(io.BytesIO(out_bytes)) as om:
+                            fr = om.convert("RGB")
+                            fr.thumbnail((TARGET_MAX, TARGET_MAX), Image.BILINEAR)
+                            preview_img = Image.new("RGB", (TARGET_MAX, TARGET_MAX), (0, 0, 0))
+                            preview_img.paste(fr, ((TARGET_MAX - fr.width) // 2, (TARGET_MAX - fr.height) // 2))
                     if cache_path:
                         try:
                             os.replace(tmp_out, cache_path)

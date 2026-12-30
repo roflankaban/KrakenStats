@@ -749,31 +749,75 @@ class WebBrowser:
     def clear_raw_gif(self, url: str) -> None:
         self._gif_raw_cache.pop(url, None)
 
-    def get_gif_bytes(self, url: str) -> Optional[bytes]:
+    def get_gif_bytes(
+        self,
+        url: str,
+        fallback_url: str = "",
+        allow_video: bool = False,
+    ) -> Optional[Tuple[bytes, str]]:
+        """Fetch raw GIF bytes (or short isGifVideo MP4 fallback) using the authenticated browser context."""
         if not url:
             return None
         cached = self._gif_raw_cache.get(url)
         if cached is not None:
             self._gif_raw_cache.move_to_end(url)
-            return cached
+            return cached, "gif"
         try:
             resp = self.page.context.request.get(url, timeout=15000)
             if resp.ok:
+                ctype = (resp.headers.get("content-type") or "").lower()
                 body = resp.body()
                 if body[:6] in (b"GIF87a", b"GIF89a"):
                     self._cache_raw_gif(url, body)
-                    return body
+                    return body, "gif"
+                if (
+                    allow_video
+                    and len(body) <= 25 * 1024 * 1024
+                    and (ctype.startswith("video/") or body[4:8] == b"ftyp")
+                ):
+                    return body, "video"
         except Exception:
             pass
+        if allow_video and fallback_url and fallback_url != url:
+            try:
+                resp = self.page.context.request.get(fallback_url, timeout=15000)
+                if resp.ok:
+                    ctype = (resp.headers.get("content-type") or "").lower()
+                    body = resp.body()
+                    if (
+                        len(body) <= 25 * 1024 * 1024
+                        and (ctype.startswith("video/") or body[4:8] == b"ftyp")
+                    ):
+                        return body, "video"
+            except Exception:
+                pass
         return None
 
-    def get_active_gif_url(self) -> Optional[str]:
-        """Return URL of the largest visible animated .gif on the page (or None if a video is playing)."""
+    def get_active_gif_info(self) -> Optional[Tuple[str, str, bool]]:
+        """Detect active GIF via slideshow ``currentMedia`` (blob / isGifVideo) or generic visible <img>."""
         if self.page is None:
             return None
         try:
-            return self.page.evaluate(
+            res = self.page.evaluate(
                 """() => {
+                    try {
+                        if (typeof currentMedia !== 'undefined' && currentMedia && currentMedia.url) {
+                            if (typeof isTransitioning !== 'undefined' && isTransitioning) return null;
+                            const rawUrl = String(currentMedia.url);
+                            const absUrl = new URL(rawUrl, location.href).href;
+                            const pathLow = new URL(absUrl).pathname.toLowerCase();
+                            if (currentMedia.isGifVideo) {
+                                const pb = currentMedia.playbackUrl
+                                    ? new URL(String(currentMedia.playbackUrl), location.href).href
+                                    : absUrl;
+                                return { url: absUrl, fallbackUrl: pb, isGifVideo: true };
+                            }
+                            if (pathLow.endsWith('.gif')) {
+                                return { url: absUrl, fallbackUrl: absUrl, isGifVideo: false };
+                            }
+                            return null;
+                        }
+                    } catch (e) {}
                     const isVis = (el) => {
                         const s = getComputedStyle(el);
                         if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity) <= 0.1) return false;
@@ -800,11 +844,20 @@ class WebBrowser:
                             bestUrl = src;
                         }
                     }
-                    return bestUrl;
+                    return bestUrl ? { url: bestUrl, fallbackUrl: bestUrl, isGifVideo: false } : null;
                 }"""
             )
+            if isinstance(res, dict) and res.get("url"):
+                u = str(res["url"])
+                fb = str(res.get("fallbackUrl") or u)
+                return u, fb, bool(res.get("isGifVideo", False))
+            return None
         except Exception:
             return None
+
+    def get_active_gif_url(self) -> Optional[str]:
+        info = self.get_active_gif_info()
+        return info[0] if info is not None else None
 
     def _cookie_header_for(self, url: str) -> str:
         try:
@@ -1069,8 +1122,9 @@ class WebCaptureWorker(threading.Thread):
                 else:
                     nav_img = None
 
-                gif_url = wb.get_active_gif_url()
-                if gif_url:
+                gif_info = wb.get_active_gif_info()
+                if gif_info is not None:
+                    gif_url, fb_url, is_gif_video = gif_info
                     key = (gif_url, deg)
                     if key == active_native_key:
                         # Native GIF is already playing smoothly on the pump MCU at 0% CPU
@@ -1079,8 +1133,17 @@ class WebCaptureWorker(threading.Thread):
                             self._need_frame.set()
                         continue
                     if key not in skip_native_keys:
-                        raw_gif = wb.get_gif_bytes(gif_url)
-                        prepared = prepare_kraken_gif(raw_gif, url=gif_url, orientation_deg=deg) if raw_gif else None
+                        fetched = wb.get_gif_bytes(gif_url, fallback_url=fb_url, allow_video=is_gif_video)
+                        if fetched is not None:
+                            raw_bytes, src_kind = fetched
+                            prepared = prepare_kraken_gif(
+                                raw_bytes,
+                                url=gif_url,
+                                orientation_deg=deg,
+                                source_kind=src_kind,
+                            )
+                        else:
+                            prepared = None
                         wb.clear_raw_gif(gif_url)
                         if prepared is not None:
                             kgif_bytes, preview_img = prepared
