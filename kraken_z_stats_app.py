@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tkinter as tk
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -65,6 +66,7 @@ from m3_widgets import (
     M3MetricChip,
     M3MiniChips,
     M3SegmentedBar,
+    M3Slider,
     M3Sparkline,
     M3StatusPill,
     M3Stepper,
@@ -327,6 +329,8 @@ class App:
         self._polling_busy = False
         self._closing = False
         self._restore_override_needed = False
+        self._last_bri_push_ts = 0.0
+        self._pv_dp = 188
 
         # Track themed tk widgets for instant hot-swapping
         self._bg_frames: List[Tuple[tk.Widget, str]] = []
@@ -619,13 +623,47 @@ class App:
         )
         self.mode_badge.pack(side="right")
 
-        # Circular 208x208 LCD preview inside hardware bezel ring
-        pv_size = ui.dp(208)
+        # Circular 188x188 LCD preview inside hardware bezel ring
+        pv_size = ui.dp(self._pv_dp)
         self.preview_canvas = tk.Canvas(
             sb, width=pv_size, height=pv_size,
             bg=self.theme["surface_container"], highlightthickness=0, bd=0,
         )
-        self.preview_canvas.pack(pady=(ui.dp(1), ui.dp(8)))
+        self.preview_canvas.pack(pady=(ui.dp(1), ui.dp(6)))
+
+        # Quick LCD brightness row (always accessible on every tab)
+        bri_val = int(self.settings.get("brightness", DEFAULTS["brightness"]))
+        bri_row = tk.Frame(sb, bg=self.theme["surface_container"], bd=0)
+        bri_row.pack(fill="x", pady=(0, ui.dp(8)))
+        self._reg_frame(bri_row, "surface_container")
+        self.bri_slider_stage = self._reg_widget(
+            M3Slider(
+                bri_row,
+                value=bri_val,
+                min_val=0,
+                max_val=100,
+                step=1,
+                on_change=self._on_brightness_live,
+                on_commit=self._on_brightness_commit,
+                theme=self.theme,
+                ui=ui,
+                height_dp=26,
+                icon="brightness",
+                outer_bg=self.theme["surface_container"],
+            ),
+            "surface_container",
+        )
+        self.bri_slider_stage.pack(side="left", fill="x", expand=True)
+        self.bri_badge_stage = self._reg_widget(
+            M3BadgePill(
+                bri_row, f"{bri_val}%", self.theme, ui,
+                bg_role="surface_container_highest", fg_role="on_surface",
+                outer_bg=self.theme["surface_container"],
+                font_px=9.8, pad_x=8, height_dp=22,
+            ),
+            "surface_container",
+        )
+        self.bri_badge_stage.pack(side="right", padx=(ui.dp(6), 0))
 
         # Bottom action row: Start/Stop morphing button + Rotate 90° icon button
         actions = tk.Frame(sb, bg=self.theme["surface_container"], bd=0)
@@ -1037,9 +1075,9 @@ class App:
         ob = ori_card.body
 
         self._reg_label(
-            ob, "ОРІЄНТАЦІЯ ДИСПЛЕЯ", font_px=10.2, weight="bold",
+            ob, "ДИСПЛЕЙ KRAKEN Z", font_px=10.2, weight="bold",
             bg_role="surface_container", fg_role="on_surface_variant",
-        ).pack(anchor="w", pady=(0, ui.dp(10)))
+        ).pack(anchor="w", pady=(0, ui.dp(8)))
 
         self.ori_bar = self._reg_widget(
             M3SegmentedBar(
@@ -1049,7 +1087,7 @@ class App:
                 on_select=self._apply_orientation,
                 theme=self.theme,
                 ui=ui,
-                height_dp=42,
+                height_dp=38,
                 font_px=12.8,
                 emphasis="tonal",
                 outer_bg=self.theme["surface_container"],
@@ -1058,11 +1096,61 @@ class App:
         )
         self.ori_bar.pack(fill="x")
 
+        ori_sep = tk.Frame(ob, bg=self.theme["outline_variant"], height=1, bd=0)
+        ori_sep.pack(fill="x", pady=(ui.dp(10), ui.dp(10)))
+        self._reg_frame(ori_sep, "outline_variant")
+
+        bri_val = int(self.settings.get("brightness", DEFAULTS["brightness"]))
+        bri_hdr = tk.Frame(ob, bg=self.theme["surface_container"], bd=0)
+        bri_hdr.pack(fill="x")
+        self._reg_frame(bri_hdr, "surface_container")
         self._reg_label(
-            ob,
-            "Повертає зображення апаратно на екрані Kraken Z (відповідає монтажу шлангів помпи).",
-            font_px=10.5, bg_role="surface_container", fg_role="on_surface_variant",
-        ).pack(anchor="w", pady=(ui.dp(10), 0))
+            bri_hdr, "Яскравість екрана", font_px=12, weight="bold",
+            bg_role="surface_container", fg_role="on_surface",
+        ).pack(side="left")
+        self.bri_badge_tab = self._reg_widget(
+            M3BadgePill(
+                bri_hdr, f"{bri_val}%", self.theme, ui,
+                bg_role="primary_container", fg_role="on_primary_container",
+                outer_bg=self.theme["surface_container"],
+                font_px=9.8, pad_x=9, height_dp=22,
+            ),
+            "surface_container",
+        )
+        self.bri_badge_tab.pack(side="right")
+        self.bri_chips = self._reg_widget(
+            M3MiniChips(
+                bri_hdr,
+                values=[(0.0, "0%"), (25.0, "25%"), (50.0, "50%"), (75.0, "75%"), (100.0, "100%")],
+                active_val=float(bri_val),
+                on_select=lambda v: self._on_brightness_commit(int(round(v))),
+                theme=self.theme,
+                ui=ui,
+                height_dp=24,
+                outer_bg=self.theme["surface_container"],
+            ),
+            "surface_container",
+        )
+        self.bri_chips.pack(side="right", padx=(0, ui.dp(8)))
+
+        self.bri_slider_tab = self._reg_widget(
+            M3Slider(
+                ob,
+                value=bri_val,
+                min_val=0,
+                max_val=100,
+                step=1,
+                on_change=self._on_brightness_live,
+                on_commit=self._on_brightness_commit,
+                theme=self.theme,
+                ui=ui,
+                height_dp=28,
+                icon="brightness",
+                outer_bg=self.theme["surface_container"],
+            ),
+            "surface_container",
+        )
+        self.bri_slider_tab.pack(fill="x", pady=(ui.dp(6), 0))
 
         # Card 2: Update Timings
         tim_card = self._reg_card(
@@ -1401,7 +1489,7 @@ class App:
         self._bezel_cache_key = key
 
     def _display_preview_image(self, lcd_img: Image.Image) -> None:
-        size = self.ui.dp(208)
+        size = self.ui.dp(self._pv_dp)
         th = self.theme
         self._ensure_bezel_cache(size)
         frame = self._bezel_base.copy()
@@ -1688,6 +1776,32 @@ class App:
         if self.engine and self.engine.is_alive():
             self.engine.request_web_reload()
 
+    def _sync_brightness_ui(self, val: int) -> None:
+        txt = f"{val}%"
+        self.bri_slider_stage.set_value(val)
+        self.bri_slider_tab.set_value(val)
+        self.bri_badge_stage.set_text(txt)
+        self.bri_badge_tab.set_text(txt)
+        self.bri_chips.set_active(float(val))
+
+    def _on_brightness_live(self, val: int) -> None:
+        bri = max(0, min(100, int(val)))
+        self.settings["brightness"] = bri
+        self._sync_brightness_ui(bri)
+        now = time.perf_counter()
+        if self.engine and self.engine.is_alive() and (now - self._last_bri_push_ts) >= 0.06:
+            self._last_bri_push_ts = now
+            self.engine.trigger_brightness()
+
+    def _on_brightness_commit(self, val: int) -> None:
+        bri = max(0, min(100, int(val)))
+        self.settings["brightness"] = bri
+        self._sync_brightness_ui(bri)
+        save_settings(self.settings)
+        self._last_bri_push_ts = time.perf_counter()
+        if self.engine and self.engine.is_alive():
+            self.engine.trigger_brightness()
+
     def _apply_autostart(self) -> None:
         set_start_with_windows(bool(self.var_autostart.get()))
         self._save_and_refresh()
@@ -1722,6 +1836,7 @@ class App:
         self.mode_badge.set_text(MODES[DEFAULTS["mode"]])
         self.ori_bar.set_active(str(DEFAULTS["orientation"]))
         self.ori_badge.set_text(f"{DEFAULTS['orientation']}°")
+        self._sync_brightness_ui(int(DEFAULTS["brightness"]))
         self.style_bar_inline.set_active(DEFAULTS["lcd_style"])
         self.style_bar_tab.set_active(DEFAULTS["lcd_style"])
         self.interval_stepper.refresh()

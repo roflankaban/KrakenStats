@@ -135,6 +135,18 @@ def draw_icon(
     elif name == "minus":
         r = s * 0.50
         draw.line([(cx - r, cy), (cx + r, cy)], fill=c, width=w)
+    elif name == "brightness":
+        rc = s * 0.36
+        draw.ellipse([cx - rc, cy - rc, cx + rc, cy + rc], fill=c)
+        r0, r1 = s * 0.56, s * 0.80
+        for i in range(8):
+            a = math.radians(i * 45)
+            ca, sa = math.cos(a), math.sin(a)
+            draw.line(
+                [(cx + ca * r0, cy + sa * r0), (cx + ca * r1, cy + sa * r1)],
+                fill=c,
+                width=max(2, int(round(stroke * 0.9))),
+            )
     elif name == "rotate":
         r = s * 0.72
         draw.arc([cx - r, cy - r, cx + r, cy + r], start=-65, end=215, fill=c, width=w)
@@ -1913,6 +1925,222 @@ class M3MiniChips(tk.Canvas):
                 fg = th["on_surface_variant"]
             d.rounded_rectangle([lx0 * SS + 1, 1, lx1 * SS - 1, sh - 2], radius=sh / 2.0, fill=hex_to_rgba(bg, 255))
             d.text(((lx0 + lx1) * SS / 2.0, sh / 2.0), label, font=f, fill=hex_to_rgba(fg), anchor="mm")
+
+        self._photo = _pil_to_tk(img, w, h)
+        self.delete("all")
+        self.create_image(0, 0, anchor="nw", image=self._photo)
+
+
+class M3Slider(tk.Canvas):
+    """Material 3 Expressive thick-track slider with vertical pill handle and leading icon."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        value: float = 100,
+        min_val: float = 0,
+        max_val: float = 100,
+        step: float = 1,
+        on_change: Optional[Callable[[int], None]] = None,
+        on_commit: Optional[Callable[[int], None]] = None,
+        theme: Optional[Dict[str, str]] = None,
+        ui: Optional[UIScale] = None,
+        height_dp: float = 28,
+        icon: Optional[str] = None,
+        outer_bg: Optional[str] = None,
+    ) -> None:
+        self._theme = theme or {}
+        self._ui = ui or UIScale(1.0)
+        self._min = float(min_val)
+        self._max = float(max_val)
+        self._step = max(1e-6, float(step))
+        self._value = self._clamp(value)
+        self._on_change = on_change
+        self._on_commit = on_commit
+        self._height_dp = height_dp
+        self._icon = icon
+        self._outer_bg = outer_bg or self._theme.get("surface_container", "#1E1E24")
+        self._hover = False
+        self._dragging = False
+        self._width = self._ui.dp(180)
+        self._photo: Optional[ImageTk.PhotoImage] = None
+
+        h = self._ui.dp(height_dp)
+        super().__init__(
+            parent,
+            bg=self._outer_bg,
+            highlightthickness=0,
+            bd=0,
+            width=self._width,
+            height=h,
+            cursor="hand2",
+        )
+        self.bind("<Configure>", self._on_configure)
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<B1-Motion>", self._on_drag)
+        self.bind("<ButtonRelease-1>", self._on_release)
+        self.bind("<MouseWheel>", self._on_wheel)
+        self._redraw()
+
+    def _clamp(self, val: float) -> int:
+        v = max(self._min, min(self._max, float(val)))
+        snapped = round((v - self._min) / self._step) * self._step + self._min
+        return int(round(max(self._min, min(self._max, snapped))))
+
+    def _track_bounds(self) -> Tuple[float, float]:
+        ui = self._ui
+        left = float(ui.dp(24)) if self._icon else float(ui.dp(4))
+        right = max(left + ui.dp(24), float(self._width - ui.dp(4)))
+        return left, right
+
+    def _val_from_x(self, x: float) -> int:
+        x0, x1 = self._track_bounds()
+        frac = (x - x0) / max(1.0, x1 - x0)
+        frac = max(0.0, min(1.0, frac))
+        return self._clamp(self._min + frac * (self._max - self._min))
+
+    def _on_configure(self, e) -> None:
+        if e.width > 8 and e.width != self._width:
+            self._width = e.width
+            self._redraw()
+
+    def _on_enter(self, _e) -> None:
+        self._hover = True
+        self._redraw()
+
+    def _on_leave(self, _e) -> None:
+        self._hover = False
+        if not self._dragging:
+            self._redraw()
+
+    def _on_press(self, e) -> None:
+        self._dragging = True
+        val = self._val_from_x(e.x)
+        changed = val != self._value
+        self._value = val
+        self._redraw()
+        if changed and self._on_change:
+            self._on_change(val)
+
+    def _on_drag(self, e) -> None:
+        if not self._dragging:
+            return
+        val = self._val_from_x(e.x)
+        if val != self._value:
+            self._value = val
+            self._redraw()
+            if self._on_change:
+                self._on_change(val)
+
+    def _on_release(self, e) -> None:
+        if not self._dragging:
+            return
+        self._dragging = False
+        val = self._val_from_x(e.x)
+        self._value = val
+        self._redraw()
+        if self._on_commit:
+            self._on_commit(val)
+
+    def _on_wheel(self, e) -> None:
+        delta = 5 if e.delta > 0 else -5
+        val = self._clamp(self._value + delta)
+        if val != self._value:
+            self._value = val
+            self._redraw()
+            if self._on_change:
+                self._on_change(val)
+            if self._on_commit:
+                self._on_commit(val)
+
+    def set_value(self, val: float) -> None:
+        nv = self._clamp(val)
+        if nv != self._value:
+            self._value = nv
+            self._redraw()
+
+    def apply_theme(self, theme: Dict[str, str], outer_bg: Optional[str] = None) -> None:
+        self._theme = theme
+        if outer_bg is not None:
+            self._outer_bg = outer_bg
+        self._redraw()
+
+    def _redraw(self) -> None:
+        ui = self._ui
+        th = self._theme
+        w = max(ui.dp(60), self._width)
+        h = ui.dp(self._height_dp)
+        self.configure(bg=self._outer_bg, height=h)
+
+        sw, sh = w * SS, h * SS
+        img = Image.new("RGBA", (sw, sh), hex_to_rgba(self._outer_bg, 255))
+        d = ImageDraw.Draw(img)
+
+        cy = sh / 2.0
+        if self._icon:
+            ic_col = th["primary"] if (self._dragging or self._hover) else th["on_surface_variant"]
+            draw_icon(d, self._icon, ui.dpf(9.5) * SS, cy, ui.dpf(15.5) * SS, hex_to_rgba(ic_col, 255), stroke=1.8 * SS)
+
+        x0_1x, x1_1x = self._track_bounds()
+        tx0 = x0_1x * SS
+        tx1 = x1_1x * SS
+        track_h = ui.dpf(12) * SS
+        ty0 = cy - track_h / 2.0
+        ty1 = cy + track_h / 2.0
+        tr = track_h / 2.0
+
+        frac = (self._value - self._min) / max(1e-6, self._max - self._min)
+        frac = max(0.0, min(1.0, frac))
+        hx = tx0 + frac * (tx1 - tx0)
+
+        gap = ui.dpf(4) * SS
+        handle_w = ui.dpf(5 if (self._hover or self._dragging) else 4) * SS
+        handle_h = ui.dpf(min(self._height_dp - 4, 24)) * SS
+        hh_half = handle_h / 2.0
+        hw_half = handle_w / 2.0
+
+        active_col = th["primary"]
+        if self._dragging:
+            active_col = blend_hex(active_col, "#FFFFFF", 0.14)
+        inactive_col = th["surface_container_highest"]
+        if self._hover and not self._dragging:
+            inactive_col = blend_hex(inactive_col, th["on_surface"], 0.06)
+
+        # Active left track
+        ax1 = hx - hw_half - gap
+        if ax1 > tx0 + 2:
+            r_right = ui.dpf(2.5) * SS
+            _rrect_corners(
+                d, tx0, ty0, ax1, ty1,
+                radii=(tr, r_right, r_right, tr),
+                fill=hex_to_rgba(active_col, 255),
+            )
+
+        # Inactive right track
+        ix0 = hx + hw_half + gap
+        if tx1 > ix0 + 2:
+            r_left = ui.dpf(2.5) * SS
+            _rrect_corners(
+                d, ix0, ty0, tx1, ty1,
+                radii=(r_left, tr, tr, r_left),
+                fill=hex_to_rgba(inactive_col, 255),
+            )
+
+        # Stop dot at the end of inactive track
+        if self._value < self._max:
+            dr = ui.dpf(2.2) * SS
+            dx = tx1 - tr
+            if dx > ix0 + dr:
+                d.ellipse([dx - dr, cy - dr, dx + dr, cy + dr], fill=hex_to_rgba(th["primary"], 180))
+
+        # Vertical pill handle
+        d.rounded_rectangle(
+            [hx - hw_half, cy - hh_half, hx + hw_half, cy + hh_half],
+            radius=hw_half,
+            fill=hex_to_rgba(active_col, 255),
+        )
 
         self._photo = _pil_to_tk(img, w, h)
         self.delete("all")

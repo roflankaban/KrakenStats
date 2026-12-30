@@ -78,6 +78,7 @@ DEFAULTS: Dict[str, Any] = {
     "start_with_windows": False,
     "minimize_to_tray": True,
     "orientation": 0,
+    "brightness": 100,
     "visible": ["ram", "vram"],
     "mode": "metrics",
     "url": "",
@@ -146,6 +147,11 @@ def load_settings() -> Dict[str, Any]:
         s["web_fps"] = 0.0
 
     s["web_downscale"] = bool(s.get("web_downscale", True))
+
+    try:
+        s["brightness"] = max(0, min(100, int(s.get("brightness", DEFAULTS["brightness"]))))
+    except Exception:
+        s["brightness"] = int(DEFAULTS["brightness"])
 
     return s
 
@@ -1090,6 +1096,10 @@ class StatsEngine(threading.Thread):
             self._web_worker.wake()
         self.wake_event.set()
 
+    def trigger_brightness(self) -> None:
+        """Wake the main loop immediately to push updated LCD brightness without forcing a screenshot."""
+        self.wake_event.set()
+
     def stop(self) -> None:
         self.stop_event.set()
         self.wake_event.set()
@@ -1141,6 +1151,7 @@ class StatsEngine(threading.Thread):
 
         ensure_bulk_device(device)
         applied_orientation: Optional[int] = None
+        applied_brightness: Optional[int] = None
         img_path = PREVIEW_PATH
         self._fast_lcd = FastKrakenLCD(device) if FastKrakenLCD.is_compatible(device) else None
         self._slide_idx = 0
@@ -1186,6 +1197,13 @@ class StatsEngine(threading.Thread):
             device.set_screen("lcd", "static", img_path)
             return True
 
+        def apply_brightness_if_needed() -> None:
+            nonlocal applied_brightness
+            bri = max(0, min(100, int(self.settings.get("brightness", DEFAULTS["brightness"]))))
+            if bri != applied_brightness:
+                device.set_screen("lcd", "brightness", bri)
+                applied_brightness = bri
+
         try:
             while not self.stop_event.is_set():
                 self.wake_event.clear()
@@ -1193,6 +1211,7 @@ class StatsEngine(threading.Thread):
                 mode = self.settings.get("mode", "metrics")
 
                 try:
+                    apply_brightness_if_needed()
                     deg = int(self.settings.get("orientation", 0))
                     if deg in ORIENTATIONS and deg != applied_orientation:
                         device.set_screen("lcd", "orientation", deg)
@@ -1208,8 +1227,9 @@ class StatsEngine(threading.Thread):
                             )
                             self._web_worker.start()
 
-                        item = self._web_worker.take_frame(timeout=0.25)
+                        item = self._web_worker.take_frame(timeout=0.10)
                         if item is None:
+                            apply_brightness_if_needed()
                             now_t = time.perf_counter()
                             if now_t - last_telemetry_ts >= 2.5:
                                 last_telemetry_ts = now_t
