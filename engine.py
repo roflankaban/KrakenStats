@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import base64
-from collections import deque
+from collections import OrderedDict, deque
 import io
 import json
 import math
@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 import liquidctl
@@ -29,7 +29,13 @@ from lcd_renderer import (
     render_metrics_lcd,
 )
 from m3_theme import DEFAULT_THEME_KEY, THEMES, get_theme
-from media_downscaler import VideoDownscaler, downscale_image_bytes, read_mp4_range
+from media_downscaler import (
+    MAX_KRAKEN_GIF_BYTES,
+    VideoDownscaler,
+    downscale_image_bytes,
+    prepare_kraken_gif,
+    read_mp4_range,
+)
 
 APP_NAME = "Kraken Stats"
 APP_DIR = Path(os.environ.get("APPDATA", tempfile.gettempdir())) / "KrakenStats"
@@ -420,13 +426,19 @@ class FastKrakenLCD:
         msg = self._hid_write_expect([0x32, 0x02, bucket_idx], b"\x33\x02")
         return bool(msg and msg[14] == 0x1)
 
-    def _setup_bucket_safe(self, bucket_idx: int, offset_bytes: List[int]) -> bool:
+    def _setup_bucket_safe(
+        self,
+        bucket_idx: int,
+        offset_bytes: List[int],
+        size_bytes: Optional[List[int]] = None,
+    ) -> bool:
+        sb = self._size_bytes if size_bytes is None else size_bytes
         msg = self._hid_write_expect(
             [
                 0x32, 0x01,
                 bucket_idx, bucket_idx + 1,
                 offset_bytes[0], offset_bytes[1],
-                self._size_bytes[0], self._size_bytes[1],
+                sb[0], sb[1],
                 0x1,
             ],
             b"\x33\x01",
@@ -536,6 +548,92 @@ class FastKrakenLCD:
             self._initialized = False
             return self._record_failure()
 
+    def send_native_gif(self, gif_bytes: bytes) -> bool:
+        """Upload a full animated GIF89a once into bucket 0 (mode 0x01) for 24-60 FPS hardware playback."""
+        if self.disabled or not self.is_compatible(self.device):
+            return False
+        if not gif_bytes or len(gif_bytes) > MAX_KRAKEN_GIF_BYTES:
+            self.last_error = f"bad native gif len {len(gif_bytes) if gif_bytes else 0}"
+            return False
+
+        dev = self.device
+        bd = dev.bulk_device
+        header = bytes([
+            0x12, 0xFA, 0x01, 0xE8,
+            0xAB, 0xCD, 0xEF, 0x98,
+            0x76, 0x54, 0x32, 0x10,
+            0x01, 0x00, 0x00, 0x00,
+        ]) + len(gif_bytes).to_bytes(4, "little")
+        size_kb = math.ceil((len(header) + len(gif_bytes)) / 1024)
+        size_bytes = list(size_kb.to_bytes(2, "little"))
+
+        try:
+            self._reset_buckets()
+            try:
+                dev.device.clear_enqueued_reports()
+            except Exception:
+                pass
+
+            dev._write_then_read([0x36, 0x03])
+
+            if not self._setup_bucket_safe(0, [0x0, 0x0], size_bytes):
+                time.sleep(0.02)
+                if not self._setup_bucket_safe(0, [0x0, 0x0], size_bytes):
+                    self.last_error = "setup_bucket(0) native gif failed"
+                    self._initialized = False
+                    return self._record_failure()
+
+            ack = self._hid_write_expect([0x36, 0x01, 0], b"\x37\x01")
+            if not ack:
+                self.last_error = "0x36 0x01 (0) native gif no ack"
+                self._initialized = False
+                return self._record_failure()
+
+            h_written = bd.write(0x2, header)
+            if h_written != len(header):
+                self.last_error = f"native gif header write {h_written}/{len(header)}"
+                try:
+                    dev._write([0x36, 0x02])
+                except Exception:
+                    pass
+                self._initialized = False
+                return self._record_failure()
+
+            chunk_size = self._CHUNK_LADDER[self._chunk_idx]
+            plen = len(gif_bytes)
+            for i in range(0, plen, chunk_size):
+                chunk = gif_bytes[i : i + chunk_size]
+                written = bd.write(0x2, chunk)
+                if written != len(chunk):
+                    self.last_error = f"native gif chunk {chunk_size} wrote {written}/{len(chunk)}"
+                    try:
+                        dev._write([0x36, 0x02])
+                    except Exception:
+                        pass
+                    self._initialized = False
+                    if self._chunk_idx + 1 < len(self._CHUNK_LADDER):
+                        self._chunk_idx += 1
+                        return False
+                    return self._record_failure()
+
+            dev._write([0x36, 0x02])
+            if not self._switch_bucket_safe(0):
+                time.sleep(0.04)
+                if not self._switch_bucket_safe(0):
+                    self.last_error = "switch_bucket(0) native gif failed"
+                    self._initialized = False
+                    return self._record_failure()
+
+            # Force full bucket reset when returning to 401 KB RGB0 ping-pong later
+            self._initialized = False
+            self._consecutive_failures = 0
+            self.last_error = ""
+            return True
+        except Exception as e:
+            self.last_error = f"{type(e).__name__}: {e}"
+            self._initialized = False
+            return self._record_failure()
+
     def send_image(self, img: Image.Image, orientation_deg: int = 0) -> bool:
         return self.send_rgb0(image_to_rgb0_bytes(img, orientation_deg))
 
@@ -560,8 +658,74 @@ class WebBrowser:
         self.cdp = None
         self.video_ds = VideoDownscaler()
         self._downscale_enabled = downscale_enabled or (lambda: True)
+        self._gif_raw_cache: "OrderedDict[str, bytes]" = OrderedDict()
         self.failed = False
         self.current_url: Optional[str] = None
+
+    def _cache_raw_gif(self, url: str, body: bytes) -> None:
+        if not url or not body or len(body) > 80 * 1024 * 1024:
+            return
+        self._gif_raw_cache.pop(url, None)
+        self._gif_raw_cache[url] = body
+        while len(self._gif_raw_cache) > 2:
+            self._gif_raw_cache.popitem(last=False)
+
+    def get_gif_bytes(self, url: str) -> Optional[bytes]:
+        if not url:
+            return None
+        cached = self._gif_raw_cache.get(url)
+        if cached is not None:
+            self._gif_raw_cache.move_to_end(url)
+            return cached
+        try:
+            resp = self.page.context.request.get(url, timeout=15000)
+            if resp.ok:
+                body = resp.body()
+                if body[:6] in (b"GIF87a", b"GIF89a"):
+                    self._cache_raw_gif(url, body)
+                    return body
+        except Exception:
+            pass
+        return None
+
+    def get_active_gif_url(self) -> Optional[str]:
+        """Return URL of the largest visible animated .gif on the page (or None if a video is playing)."""
+        if self.page is None:
+            return None
+        try:
+            return self.page.evaluate(
+                """() => {
+                    const isVis = (el) => {
+                        const s = getComputedStyle(el);
+                        if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity) <= 0.1) return false;
+                        const r = el.getBoundingClientRect();
+                        return r.width >= 140 || r.height >= 140;
+                    };
+                    for (const v of document.querySelectorAll('video')) {
+                        if (isVis(v) && v.readyState >= 2) return null;
+                    }
+                    let bestUrl = null;
+                    let bestArea = 0;
+                    for (const img of document.querySelectorAll('img')) {
+                        if (!img.complete || img.naturalWidth <= 0 || !isVis(img)) continue;
+                        const src = img.currentSrc || img.src || '';
+                        if (!src) continue;
+                        let p = '';
+                        try { p = new URL(src, location.href).pathname.toLowerCase(); }
+                        catch (e) { p = src.split('?')[0].toLowerCase(); }
+                        if (!p.endsWith('.gif')) continue;
+                        const r = img.getBoundingClientRect();
+                        const area = r.width * r.height;
+                        if (area > bestArea) {
+                            bestArea = area;
+                            bestUrl = src;
+                        }
+                    }
+                    return bestUrl;
+                }"""
+            )
+        except Exception:
+            return None
 
     def _cookie_header_for(self, url: str) -> str:
         try:
@@ -609,6 +773,9 @@ class WebBrowser:
                 ctype = (resp.headers.get("content-type") or "").lower()
                 if ctype.startswith("image/") and ctype != "image/svg+xml":
                     body = resp.body()
+                    ct_base = ctype.split(";", 1)[0].strip().lower()
+                    if ct_base == "image/gif" or body[:6] in (b"GIF87a", b"GIF89a") or path_low.endswith(".gif"):
+                        self._cache_raw_gif(url, body)
                     small_body, small_ct = downscale_image_bytes(body, ctype, url)
                     headers = dict(resp.headers)
                     headers["content-type"] = small_ct
@@ -728,7 +895,7 @@ class WebBrowser:
 
 
 class WebCaptureWorker(threading.Thread):
-    """Dedicated single-thread Playwright CDP producer overlapping capture with USB I/O."""
+    """Dedicated single-thread Playwright CDP producer with native Kraken Z GIF upload & RGB0 streaming."""
 
     def __init__(
         self,
@@ -742,7 +909,7 @@ class WebCaptureWorker(threading.Thread):
         self._need_frame = threading.Event()
         self._frame_ready = threading.Event()
         self._lock = threading.Lock()
-        self._slot: Optional[Tuple[Optional[Image.Image], Optional[bytes], str, int]] = None
+        self._slot: Optional[Tuple[Optional[Image.Image], Optional[Tuple[str, bytes]], str, int]] = None
         self._need_frame.set()
 
     def stop(self) -> None:
@@ -753,7 +920,9 @@ class WebCaptureWorker(threading.Thread):
     def wake(self) -> None:
         self._need_frame.set()
 
-    def take_frame(self, timeout: float = 0.25) -> Optional[Tuple[Optional[Image.Image], Optional[bytes], str, int]]:
+    def take_frame(
+        self, timeout: float = 0.25
+    ) -> Optional[Tuple[Optional[Image.Image], Optional[Tuple[str, bytes]], str, int]]:
         if not self._frame_ready.wait(timeout):
             return None
         with self._lock:
@@ -767,6 +936,8 @@ class WebCaptureWorker(threading.Thread):
 
     def run(self) -> None:
         wb = WebBrowser(downscale_enabled=self._downscale_enabled)
+        active_native_key: Optional[Tuple[str, int]] = None
+        skip_native_keys: Set[Tuple[str, int]] = set()
         try:
             while not self._stop_event.is_set():
                 if not self._need_frame.wait(0.2):
@@ -781,28 +952,69 @@ class WebCaptureWorker(threading.Thread):
                     url = "https://" + url
 
                 if not url:
+                    active_native_key = None
                     self._publish(None, None, "Веб: вкажи URL у налаштуваннях", deg)
                     self._stop_event.wait(0.25)
                     continue
 
                 if not wb.ensure():
+                    active_native_key = None
                     self._publish(None, None, "Веб: браузер недоступний", deg)
                     self._stop_event.wait(0.5)
                     continue
 
-                img = wb.screenshot(url, force_reload=force_reload)
+                if wb.current_url != url or force_reload:
+                    active_native_key = None
+                    nav_img = wb.screenshot(url, force_reload=force_reload)
+                    if nav_img is None:
+                        self._publish(None, None, "Веб: не вдалося оновити", deg)
+                        self._stop_event.wait(0.35)
+                        continue
+                else:
+                    nav_img = None
+
+                gif_url = wb.get_active_gif_url()
+                if gif_url:
+                    key = (gif_url, deg)
+                    if key == active_native_key:
+                        # Native GIF is already playing smoothly on the pump MCU at 0% CPU
+                        self._need_frame.wait(0.30)
+                        if not self._stop_event.is_set():
+                            self._need_frame.set()
+                        continue
+                    if key not in skip_native_keys:
+                        raw_gif = wb.get_gif_bytes(gif_url)
+                        prepared = prepare_kraken_gif(raw_gif, url=gif_url, orientation_deg=deg) if raw_gif else None
+                        if prepared is not None:
+                            kgif_bytes, preview_img = prepared
+                            active_native_key = key
+                            self._publish(preview_img, ("native_gif", kgif_bytes), "Веб · Нативний GIF", deg)
+                            continue
+                        if len(skip_native_keys) > 64:
+                            skip_native_keys.clear()
+                        skip_native_keys.add(key)
+                else:
+                    active_native_key = None
+
+                img = nav_img if nav_img is not None else wb.screenshot(url, force_reload=False)
                 if img is not None:
                     rgb0 = image_to_rgb0_bytes(img, deg)
-                    self._publish(img, rgb0, f"Веб: {url}", deg)
+                    self._publish(img, ("rgb0", rgb0), f"Веб: {url}", deg)
                 else:
                     self._publish(None, None, "Веб: не вдалося оновити", deg)
                     self._stop_event.wait(0.35)
         finally:
             wb.close()
 
-    def _publish(self, img: Optional[Image.Image], rgb0: Optional[bytes], msg: str, deg: int) -> None:
+    def _publish(
+        self,
+        img: Optional[Image.Image],
+        encoded: Optional[Tuple[str, bytes]],
+        msg: str,
+        deg: int,
+    ) -> None:
         with self._lock:
-            self._slot = (img, rgb0, msg, deg)
+            self._slot = (img, encoded, msg, deg)
             self._frame_ready.set()
 
 
@@ -998,35 +1210,59 @@ class StatsEngine(threading.Thread):
 
                         item = self._web_worker.take_frame(timeout=0.25)
                         if item is None:
+                            now_t = time.perf_counter()
+                            if now_t - last_telemetry_ts >= 2.5:
+                                last_telemetry_ts = now_t
+                                _, lines, vals = self._collect()
+                                self.on_telemetry(vals, lines, meta)
                             continue
-                        w_img, w_rgb0, status_msg, w_deg = item
+                        w_img, w_encoded, status_msg, w_deg = item
 
-                        if w_img is not None and w_rgb0 is not None:
-                            is_dup = (w_rgb0 == last_rgb0 and w_deg == last_rgb0_deg)
-                            if not is_dup:
-                                send_frame(w_img, w_deg, rgb0=w_rgb0)
-                                last_rgb0 = w_rgb0
-                                last_rgb0_deg = w_deg
-                                now_p = time.perf_counter()
-                                fps_times.append(now_p)
-                                while fps_times and now_p - fps_times[0] > 1.0:
-                                    fps_times.popleft()
-                                push_preview(w_img)
-                            else:
-                                # Static frame: avoid redundant USB writes
-                                now_p = time.perf_counter()
-                                while fps_times and now_p - fps_times[0] > 1.0:
-                                    fps_times.popleft()
-                                self.wake_event.wait(0.015)
-
-                            now_s = time.perf_counter()
-                            if now_s - last_status_ts >= 0.75:
-                                last_status_ts = now_s
-                                fps_val = len(fps_times)
-                                if fps_val > 0:
-                                    self.on_status(f"Веб · {fps_val} FPS")
+                        if w_img is not None and w_encoded is not None:
+                            enc_kind, w_payload = w_encoded
+                            if enc_kind == "native_gif":
+                                ok = (
+                                    self._fast_lcd.send_native_gif(w_payload)
+                                    if self._fast_lcd is not None and not self._fast_lcd.disabled
+                                    else False
+                                )
+                                if ok:
+                                    last_rgb0 = None
+                                    last_rgb0_deg = None
+                                    fps_times.clear()
+                                    push_preview(w_img)
+                                    mb = len(w_payload) / (1024 * 1024)
+                                    self.on_status(f"Веб · Нативний GIF ({mb:.1f} МБ)")
+                                    last_status_ts = time.perf_counter()
                                 else:
-                                    self.on_status("Веб · статичний кадр")
+                                    send_frame(w_img, w_deg)
+                                    push_preview(w_img)
+                            else:
+                                is_dup = (w_payload == last_rgb0 and w_deg == last_rgb0_deg)
+                                if not is_dup:
+                                    send_frame(w_img, w_deg, rgb0=w_payload)
+                                    last_rgb0 = w_payload
+                                    last_rgb0_deg = w_deg
+                                    now_p = time.perf_counter()
+                                    fps_times.append(now_p)
+                                    while fps_times and now_p - fps_times[0] > 1.0:
+                                        fps_times.popleft()
+                                    push_preview(w_img)
+                                else:
+                                    # Static frame: avoid redundant USB writes
+                                    now_p = time.perf_counter()
+                                    while fps_times and now_p - fps_times[0] > 1.0:
+                                        fps_times.popleft()
+                                    self.wake_event.wait(0.015)
+
+                                now_s = time.perf_counter()
+                                if now_s - last_status_ts >= 0.75:
+                                    last_status_ts = now_s
+                                    fps_val = len(fps_times)
+                                    if fps_val > 0:
+                                        self.on_status(f"Веб · {fps_val} FPS")
+                                    else:
+                                        self.on_status("Веб · статичний кадр")
                         else:
                             now_s = time.perf_counter()
                             if now_s - last_status_ts >= 0.75:

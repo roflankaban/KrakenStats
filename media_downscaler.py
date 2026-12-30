@@ -22,6 +22,8 @@ TARGET_MAX = 320
 DISK_CACHE_DIR = os.path.join(tempfile.gettempdir(), "KrakenStats_media_cache")
 MAX_DISK_CACHE_BYTES = 150 * 1024 * 1024  # 150 MB
 MAX_MEM_CACHE_BYTES = 32 * 1024 * 1024    # 32 MB
+MAX_TRANSCODE_SOURCE_BYTES = 150 * 1024 * 1024  # 150 MB: skip full transcode for huge videos
+MAX_KRAKEN_GIF_BYTES = 20 * 1024 * 1024         # 20 MB: safely below Kraken Z 24 MB LCD limit
 FAILED_TTL_SEC = 120.0
 _CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 _BELOW_NORMAL_PRIORITY_CLASS = 0x00004000 if sys.platform == "win32" else 0
@@ -276,6 +278,137 @@ def downscale_image_bytes(
     return result
 
 
+def prepare_kraken_gif(
+    data: bytes,
+    url: str = "",
+    orientation_deg: int = 0,
+) -> Optional[Tuple[bytes, Image.Image]]:
+    """Prepare a native Kraken Z 320x320 animated GIF89a (<=20 MB, disk-cached) + studio preview image."""
+    if not data:
+        return None
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            try:
+                im.seek(1)  # confirm animated (>= 2 frames)
+            except EOFError:
+                return None  # static 1-frame GIF -> let RGB0 display it cleanly
+            im.seek(0)
+            src_size = im.size
+            is_interlaced = bool(im.info.get("interlace"))
+            frame0 = im.convert("RGB")
+            frame0.thumbnail((TARGET_MAX, TARGET_MAX), Image.BILINEAR)
+            preview_img = Image.new("RGB", (TARGET_MAX, TARGET_MAX), (0, 0, 0))
+            px = (TARGET_MAX - frame0.width) // 2
+            py = (TARGET_MAX - frame0.height) // 2
+            preview_img.paste(frame0, (px, py))
+    except Exception:
+        return None
+
+    deg = int(orientation_deg) % 360
+    cache_path = (
+        os.path.join(DISK_CACHE_DIR, f"kgif_{_url_hash(f'{url}|{deg}')}.gif")
+        if url
+        else ""
+    )
+    if cache_path and os.path.exists(cache_path):
+        try:
+            sz = os.path.getsize(cache_path)
+            if 1024 < sz <= MAX_KRAKEN_GIF_BYTES:
+                os.utime(cache_path, None)
+                with open(cache_path, "rb") as f:
+                    return f.read(), preview_img
+        except OSError:
+            pass
+
+    # Fast-path: already 320x320, unrotated, non-interlaced, looping GIF89a within size limit
+    if (
+        src_size == (TARGET_MAX, TARGET_MAX)
+        and deg == 0
+        and len(data) <= MAX_KRAKEN_GIF_BYTES
+        and not is_interlaced
+        and data[:6] == b"GIF89a"
+        and b"NETSCAPE2.0" in data
+    ):
+        return data, preview_img
+
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        return None
+
+    if deg == 90:
+        rot = ",transpose=1"
+    elif deg == 180:
+        rot = ",hflip,vflip"
+    elif deg == 270:
+        rot = ",transpose=2"
+    else:
+        rot = ""
+
+    _ensure_cache_dir()
+    tid = threading.get_ident()
+    h = hashlib.sha1(data[:2048] + str(len(data)).encode()).hexdigest()[:16]
+    tmp_in = os.path.join(DISK_CACHE_DIR, f"_kgif_in_{h}_{tid}.gif")
+    tmp_out = os.path.join(DISK_CACHE_DIR, f"_kgif_out_{h}_{tid}.gif")
+
+    passes = [
+        (
+            f"scale={TARGET_MAX}:{TARGET_MAX}:force_original_aspect_ratio=decrease:flags=fast_bilinear,"
+            f"pad={TARGET_MAX}:{TARGET_MAX}:(ow-iw)/2:(oh-ih)/2:black{rot},"
+            "split[s0][s1];[s0]palettegen=max_colors=192:reserve_transparent=0[p];"
+            "[s1][p]paletteuse=dither=bayer:bayer_scale=3"
+        ),
+        (
+            f"scale={TARGET_MAX}:{TARGET_MAX}:force_original_aspect_ratio=decrease:flags=fast_bilinear,"
+            f"pad={TARGET_MAX}:{TARGET_MAX}:(ow-iw)/2:(oh-ih)/2:black{rot},fps=15,"
+            "split[s0][s1];[s0]palettegen=max_colors=96:reserve_transparent=0[p];"
+            "[s1][p]paletteuse=dither=bayer:bayer_scale=3"
+        ),
+    ]
+
+    try:
+        with open(tmp_in, "wb") as f:
+            f.write(data)
+        for vf in passes:
+            cmd = [
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-threads", "2",
+                "-filter_threads", "1",
+                "-i", tmp_in,
+                "-vf", vf,
+                "-loop", "0",
+                tmp_out,
+            ]
+            res = subprocess.run(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+                creationflags=_FFMPEG_FLAGS,
+            )
+            if res.returncode == 0 and os.path.exists(tmp_out):
+                sz = os.path.getsize(tmp_out)
+                if 1024 < sz <= MAX_KRAKEN_GIF_BYTES:
+                    with open(tmp_out, "rb") as f:
+                        out_bytes = f.read()
+                    if cache_path:
+                        try:
+                            os.replace(tmp_out, cache_path)
+                            _prune_disk_cache()
+                        except OSError:
+                            pass
+                    return out_bytes, preview_img
+    except Exception:
+        pass
+    finally:
+        for p in (tmp_in, tmp_out):
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except OSError:
+                pass
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Cookie-Authenticated Same-Origin Video Downscaler (ffmpeg NVENC / libx264)
 # ---------------------------------------------------------------------------
@@ -346,8 +479,8 @@ class VideoDownscaler:
                 self._url_locks[key] = lk
             return lk
 
-    def _probe_video(self, url: str, hdr_arg: str) -> Optional[Tuple[str, int, int, int]]:
-        """Return (codec_name, width, height, rotation_deg) via ffprobe, or None on error."""
+    def _probe_video(self, url: str, hdr_arg: str) -> Optional[Tuple[str, int, int, int, int]]:
+        """Return (codec_name, width, height, rotation_deg, file_size_bytes) via ffprobe, or None on error."""
         if not self.ffprobe:
             return None
         try:
@@ -359,7 +492,7 @@ class VideoDownscaler:
                 cmd += ["-headers", hdr_arg]
             cmd += [
                 "-select_streams", "v:0",
-                "-show_entries", "stream=codec_name,width,height:stream_side_data=rotation",
+                "-show_entries", "stream=codec_name,width,height:stream_side_data=rotation:format=size",
                 "-of", "json",
                 url,
             ]
@@ -388,7 +521,12 @@ class VideoDownscaler:
                     except Exception:
                         rotation = 0
                     break
-            return codec, width, height, rotation
+            file_size = 0
+            try:
+                file_size = int((payload.get("format") or {}).get("size") or 0)
+            except Exception:
+                file_size = 0
+            return codec, width, height, rotation, file_size
         except Exception:
             return None
 
@@ -446,7 +584,11 @@ class VideoDownscaler:
             th = 0
             rotation = 0
             if probe is not None:
-                codec, w, h, rotation = probe
+                codec, w, h, rotation, file_size = probe
+                if file_size > MAX_TRANSCODE_SOURCE_BYTES:
+                    with self._guard:
+                        self._passthrough.add(key)
+                    return None
                 if w > 0 and h > 0:
                     if max(w, h) <= 340 and codec in _PASSTHROUGH_CODECS:
                         with self._guard:
