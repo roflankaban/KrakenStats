@@ -895,7 +895,7 @@ class App:
         fps_row.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(ui.dp(6), 0))
         self._reg_frame(fps_row, "surface_container")
         self._reg_label(
-            fps_row, "Стрім",
+            fps_row, "FPS / Стиснення",
             font_px=10.5, bg_role="surface_container", fg_role="on_surface_variant",
         ).pack(side="left")
         self.web_fps_chips = self._reg_widget(
@@ -930,24 +930,6 @@ class App:
             "surface_container",
         )
         self.web_ds_btn.pack(side="right", padx=(0, ui.dp(8)))
-
-        self.web_turbo_btn = self._reg_widget(
-            M3Button(
-                fps_row,
-                text="Турбо GIF",
-                command=self._toggle_web_turbo_gif,
-                theme=self.theme,
-                ui=ui,
-                kind="tonal" if self.settings.get("web_turbo_gif", True) else "outlined",
-                height_dp=24,
-                font_px=10.2,
-                weight="Bold",
-                outer_bg=self.theme["surface_container"],
-                min_width_dp=76,
-            ),
-            "surface_container",
-        )
-        self.web_turbo_btn.pack(side="right", padx=(0, ui.dp(6)))
 
         self._update_context_panel()
 
@@ -1706,15 +1688,6 @@ class App:
         if self.engine and self.engine.is_alive():
             self.engine.request_web_reload()
 
-    def _toggle_web_turbo_gif(self) -> None:
-        cur = bool(self.settings.get("web_turbo_gif", True))
-        nxt = not cur
-        self.settings["web_turbo_gif"] = nxt
-        self.web_turbo_btn.configure_state(kind="tonal" if nxt else "outlined")
-        save_settings(self.settings)
-        if self.engine and self.engine.is_alive():
-            self.engine.trigger_refresh()
-
     def _apply_autostart(self) -> None:
         set_start_with_windows(bool(self.var_autostart.get()))
         self._save_and_refresh()
@@ -1759,7 +1732,6 @@ class App:
         self.slide_chips_tab.set_active(DEFAULTS["slide_time"])
         self.web_fps_chips.set_active(DEFAULTS["web_fps"])
         self.web_ds_btn.configure_state(kind="tonal" if DEFAULTS["web_downscale"] else "outlined")
-        self.web_turbo_btn.configure_state(kind="tonal" if DEFAULTS["web_turbo_gif"] else "outlined")
         self.sw_autostart.refresh()
         self.sw_tray.refresh()
 

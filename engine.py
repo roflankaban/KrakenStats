@@ -78,7 +78,6 @@ DEFAULTS: Dict[str, Any] = {
     "slide_time": 3.0,
     "web_fps": 0.0,  # 0.0 = uncapped max hardware FPS
     "web_downscale": True,
-    "web_turbo_gif": True,
     "theme": DEFAULT_THEME_KEY,
     "lcd_style": "expressive",
 }
@@ -363,48 +362,25 @@ def image_to_rgb0_bytes(
     return rgba.tobytes()
 
 
-_GIF_MAX_BYTES = 256 * 1024 - 20  # fits inside 401 KB slot spacing
-
-
-def image_to_gif_bytes(
-    img: Image.Image,
-    orientation_deg: int = 0,
-    resolution: Tuple[int, int] = (SCREEN, SCREEN),
-    colors: int = 256,
-) -> Optional[bytes]:
-    """Encode a fast single-frame GIF89a (~15-45 KB, ~2 ms) matching KrakenZ3._prepare_gif_file."""
-    try:
-        work = _rotate_for_kraken(img, orientation_deg, resolution).convert("RGB")
-        ladder = (colors, 128, 64) if colors >= 256 else (colors, 64)
-        for c in ladder:
-            q = work.quantize(colors=c, method=Image.FASTOCTREE, dither=Image.Dither.NONE)
-            buf = io.BytesIO()
-            q.save(buf, format="GIF", interlace=False, save_all=True, loop=0, optimize=False)
-            data = buf.getvalue()
-            if len(data) <= _GIF_MAX_BYTES:
-                return data
-    except Exception:
-        pass
-    return None
-
-
 class FastKrakenLCD:
     """Double-buffered (bucket 0/1 ping-pong) large-chunk WinUSB uploader for Kraken Z (0x1E71:0x3008)."""
 
     _CHUNK_LADDER = (409600, 131072, 65536, 32768, 16384, 8192, 4096, 512)
-    _MAGIC_PREFIX = bytes([
-        0x12, 0xFA, 0x01, 0xE8,
-        0xAB, 0xCD, 0xEF, 0x98,
-        0x76, 0x54, 0x32, 0x10,
-    ])
 
     def __init__(self, device) -> None:
         self.device = device
         self._payload_len = SCREEN * SCREEN * 4  # 409,600 bytes
-        # Fixed non-overlapping 401 KB slots so RGB0 (401 KB) and GIF (<=256 KB) can toggle live safely
+        self._header = bytes([
+            0x12, 0xFA, 0x01, 0xE8,
+            0xAB, 0xCD, 0xEF, 0x98,
+            0x76, 0x54, 0x32, 0x10,
+            0x02, 0x00, 0x00, 0x00,
+        ]) + self._payload_len.to_bytes(4, "little")
+        data_size = math.ceil((len(self._header) + self._payload_len) / 1024)  # 401
+        self._size_bytes = list(data_size.to_bytes(2, "little"))
         self._offsets = [
             list((0).to_bytes(2, "little")),
-            list((401).to_bytes(2, "little")),
+            list(data_size.to_bytes(2, "little")),
         ]
         self._chunk_idx = 0
         self._initialized = False
@@ -444,14 +420,13 @@ class FastKrakenLCD:
         msg = self._hid_write_expect([0x32, 0x02, bucket_idx], b"\x33\x02")
         return bool(msg and msg[14] == 0x1)
 
-    def _setup_bucket_safe(self, bucket_idx: int, offset_bytes: List[int], size_kb: int) -> bool:
-        size_bytes = list(int(size_kb).to_bytes(2, "little"))
+    def _setup_bucket_safe(self, bucket_idx: int, offset_bytes: List[int]) -> bool:
         msg = self._hid_write_expect(
             [
                 0x32, 0x01,
                 bucket_idx, bucket_idx + 1,
                 offset_bytes[0], offset_bytes[1],
-                size_bytes[0], size_bytes[1],
+                self._size_bytes[0], self._size_bytes[1],
                 0x1,
             ],
             b"\x33\x01",
@@ -476,17 +451,13 @@ class FastKrakenLCD:
         if not self._initialized:
             self._reset_buckets()
 
-    def _send_payload(self, mode_byte: int, payload: bytes) -> bool:
-        """Send RGB0 (0x02) or GIF (0x01) using exact Kraken Z bucket protocol & separate 20-byte header."""
+    def send_rgb0(self, payload: bytes) -> bool:
+        """Lossless raw RGB0 path (mode 0x02) using ping-pong buckets 0/1 with separate 20-byte header."""
         if self.disabled or not self.is_compatible(self.device):
             return False
-
-        header = (
-            self._MAGIC_PREFIX
-            + bytes([mode_byte, 0x00, 0x00, 0x00])
-            + len(payload).to_bytes(4, "little")
-        )
-        size_kb = math.ceil((len(header) + len(payload)) / 1024)
+        if len(payload) != self._payload_len:
+            self.last_error = f"bad payload len {len(payload)}"
+            return False
 
         dev = self.device
         bd = dev.bulk_device
@@ -507,10 +478,10 @@ class FastKrakenLCD:
                     self._reset_buckets()
                     b = 0
 
-            if not self._setup_bucket_safe(b, self._offsets[b], size_kb):
+            if not self._setup_bucket_safe(b, self._offsets[b]):
                 # First frame after liquid-mode reset can briefly busy-reject once
                 time.sleep(0.02)
-                if not self._setup_bucket_safe(b, self._offsets[b], size_kb):
+                if not self._setup_bucket_safe(b, self._offsets[b]):
                     self.last_error = f"setup_bucket({b}) failed"
                     self._initialized = False
                     return self._record_failure()
@@ -522,9 +493,9 @@ class FastKrakenLCD:
                 return self._record_failure()
 
             # Separate 20-byte header write required by Kraken Z firmware
-            h_written = bd.write(0x2, header)
-            if h_written != len(header):
-                self.last_error = f"header write {h_written}/{len(header)}"
+            h_written = bd.write(0x2, self._header)
+            if h_written != len(self._header):
+                self.last_error = f"header write {h_written}/{len(self._header)}"
                 try:
                     dev._write([0x36, 0x02])
                 except Exception:
@@ -533,8 +504,7 @@ class FastKrakenLCD:
                 return self._record_failure()
 
             chunk_size = self._CHUNK_LADDER[self._chunk_idx]
-            plen = len(payload)
-            for i in range(0, plen, chunk_size):
+            for i in range(0, self._payload_len, chunk_size):
                 chunk = payload[i : i + chunk_size]
                 written = bd.write(0x2, chunk)
                 if written != len(chunk):
@@ -565,20 +535,6 @@ class FastKrakenLCD:
             self.last_error = f"{type(e).__name__}: {e}"
             self._initialized = False
             return self._record_failure()
-
-    def send_rgb0(self, payload: bytes) -> bool:
-        """Lossless raw RGB0 path (mode 0x02) using ping-pong buckets 0/1."""
-        if len(payload) != self._payload_len:
-            self.last_error = f"bad payload len {len(payload)}"
-            return False
-        return self._send_payload(0x02, payload)
-
-    def send_gif(self, gif_bytes: bytes) -> bool:
-        """Turbo single-frame GIF89a path (mode 0x01) using exact bucket delete/setup protocol."""
-        if not gif_bytes or len(gif_bytes) > _GIF_MAX_BYTES:
-            self.last_error = f"bad gif len {len(gif_bytes) if gif_bytes else 0}"
-            return False
-        return self._send_payload(0x01, gif_bytes)
 
     def send_image(self, img: Image.Image, orientation_deg: int = 0) -> bool:
         return self.send_rgb0(image_to_rgb0_bytes(img, orientation_deg))
@@ -732,13 +688,18 @@ class WebBrowser:
                 try:
                     res = self.cdp.send(
                         "Page.captureScreenshot",
-                        {"format": "jpeg", "quality": 85},
+                        {
+                            "format": "jpeg",
+                            "quality": 82,
+                            "fromSurface": True,
+                            "optimizeForSpeed": True,
+                        },
                     )
                     raw = base64.b64decode(res["data"])
                 except Exception:
-                    raw = self.page.screenshot(type="jpeg", quality=85)
+                    raw = self.page.screenshot(type="jpeg", quality=82)
             else:
-                raw = self.page.screenshot(type="jpeg", quality=85)
+                raw = self.page.screenshot(type="jpeg", quality=82)
 
             img = Image.open(io.BytesIO(raw)).convert("RGB")
             if img.size != (SCREEN, SCREEN):
@@ -773,17 +734,15 @@ class WebCaptureWorker(threading.Thread):
         self,
         get_target: Callable[[], Tuple[str, int, bool]],
         downscale_enabled: Optional[Callable[[], bool]] = None,
-        turbo_gif_enabled: Optional[Callable[[], bool]] = None,
     ) -> None:
         super().__init__(daemon=True)
         self._get_target = get_target
         self._downscale_enabled = downscale_enabled or (lambda: True)
-        self._turbo_gif_enabled = turbo_gif_enabled or (lambda: False)
         self._stop_event = threading.Event()
         self._need_frame = threading.Event()
         self._frame_ready = threading.Event()
         self._lock = threading.Lock()
-        self._slot: Optional[Tuple[Optional[Image.Image], Optional[Tuple[str, bytes]], str, int]] = None
+        self._slot: Optional[Tuple[Optional[Image.Image], Optional[bytes], str, int]] = None
         self._need_frame.set()
 
     def stop(self) -> None:
@@ -794,9 +753,7 @@ class WebCaptureWorker(threading.Thread):
     def wake(self) -> None:
         self._need_frame.set()
 
-    def take_frame(
-        self, timeout: float = 0.25
-    ) -> Optional[Tuple[Optional[Image.Image], Optional[Tuple[str, bytes]], str, int]]:
+    def take_frame(self, timeout: float = 0.25) -> Optional[Tuple[Optional[Image.Image], Optional[bytes], str, int]]:
         if not self._frame_ready.wait(timeout):
             return None
         with self._lock:
@@ -835,28 +792,17 @@ class WebCaptureWorker(threading.Thread):
 
                 img = wb.screenshot(url, force_reload=force_reload)
                 if img is not None:
-                    if self._turbo_gif_enabled():
-                        gif_bytes = image_to_gif_bytes(img, deg, colors=256)
-                        if gif_bytes is not None:
-                            self._publish(img, ("gif", gif_bytes), f"Веб: {url}", deg)
-                            continue
                     rgb0 = image_to_rgb0_bytes(img, deg)
-                    self._publish(img, ("rgb0", rgb0), f"Веб: {url}", deg)
+                    self._publish(img, rgb0, f"Веб: {url}", deg)
                 else:
                     self._publish(None, None, "Веб: не вдалося оновити", deg)
                     self._stop_event.wait(0.35)
         finally:
             wb.close()
 
-    def _publish(
-        self,
-        img: Optional[Image.Image],
-        encoded: Optional[Tuple[str, bytes]],
-        msg: str,
-        deg: int,
-    ) -> None:
+    def _publish(self, img: Optional[Image.Image], rgb0: Optional[bytes], msg: str, deg: int) -> None:
         with self._lock:
-            self._slot = (img, encoded, msg, deg)
+            self._slot = (img, rgb0, msg, deg)
             self._frame_ready.set()
 
 
@@ -991,7 +937,8 @@ class StatsEngine(threading.Thread):
         last_telemetry_ts = 0.0
         last_preview_ts = 0.0
         last_status_ts = 0.0
-        last_frame_key: Optional[Tuple[str, bytes, int]] = None
+        last_rgb0: Optional[bytes] = None
+        last_rgb0_deg: Optional[int] = None
         fps_times: deque = deque()
         meta = {"device_name": dev_name, "connected": True}
 
@@ -1014,17 +961,13 @@ class StatsEngine(threading.Thread):
                 last_preview_ts = now
                 self.on_preview(frame)
 
-        def send_frame(frame: Image.Image, deg: int, encoded: Optional[Tuple[str, bytes]] = None) -> bool:
+        def send_frame(frame: Image.Image, deg: int, rgb0: Optional[bytes] = None) -> bool:
             if self._fast_lcd is not None and not self._fast_lcd.disabled:
-                if encoded is not None:
-                    enc_kind, enc_data = encoded
-                    ok = (
-                        self._fast_lcd.send_gif(enc_data)
-                        if enc_kind == "gif"
-                        else self._fast_lcd.send_rgb0(enc_data)
-                    )
-                else:
-                    ok = self._fast_lcd.send_image(frame, deg)
+                ok = (
+                    self._fast_lcd.send_rgb0(rgb0)
+                    if rgb0 is not None
+                    else self._fast_lcd.send_image(frame, deg)
+                )
                 if ok:
                     return True
             frame.save(img_path)
@@ -1042,7 +985,7 @@ class StatsEngine(threading.Thread):
                     if deg in ORIENTATIONS and deg != applied_orientation:
                         device.set_screen("lcd", "orientation", deg)
                         applied_orientation = deg
-                        last_frame_key = None
+                        last_rgb0 = None
 
                     if mode == "web":
                         # Lazily start dedicated pipelined capture worker
@@ -1050,22 +993,20 @@ class StatsEngine(threading.Thread):
                             self._web_worker = WebCaptureWorker(
                                 get_web_target,
                                 downscale_enabled=lambda: bool(self.settings.get("web_downscale", True)),
-                                turbo_gif_enabled=lambda: bool(self.settings.get("web_turbo_gif", True)),
                             )
                             self._web_worker.start()
 
                         item = self._web_worker.take_frame(timeout=0.25)
                         if item is None:
                             continue
-                        w_img, w_encoded, status_msg, w_deg = item
+                        w_img, w_rgb0, status_msg, w_deg = item
 
-                        if w_img is not None and w_encoded is not None:
-                            enc_kind, w_payload = w_encoded
-                            frame_key = (enc_kind, w_payload, w_deg)
-                            is_dup = (frame_key == last_frame_key)
+                        if w_img is not None and w_rgb0 is not None:
+                            is_dup = (w_rgb0 == last_rgb0 and w_deg == last_rgb0_deg)
                             if not is_dup:
-                                send_frame(w_img, w_deg, encoded=w_encoded)
-                                last_frame_key = frame_key
+                                send_frame(w_img, w_deg, rgb0=w_rgb0)
+                                last_rgb0 = w_rgb0
+                                last_rgb0_deg = w_deg
                                 now_p = time.perf_counter()
                                 fps_times.append(now_p)
                                 while fps_times and now_p - fps_times[0] > 1.0:
@@ -1083,8 +1024,7 @@ class StatsEngine(threading.Thread):
                                 last_status_ts = now_s
                                 fps_val = len(fps_times)
                                 if fps_val > 0:
-                                    tag = "GIF" if enc_kind == "gif" else "RGB"
-                                    self.on_status(f"Веб · {fps_val} FPS · {tag}")
+                                    self.on_status(f"Веб · {fps_val} FPS")
                                 else:
                                     self.on_status("Веб · статичний кадр")
                         else:
@@ -1093,7 +1033,7 @@ class StatsEngine(threading.Thread):
                                 last_status_ts = now_s
                                 self.on_status(status_msg)
                             # Fallback display if web unavailable
-                            if last_frame_key is None:
+                            if last_rgb0 is None:
                                 blocks, lines, vals = self._collect()
                                 theme = get_theme(self.settings.get("theme", DEFAULT_THEME_KEY))
                                 lcd_style = self.settings.get("lcd_style", "expressive")
@@ -1107,9 +1047,9 @@ class StatsEngine(threading.Thread):
                                 self.on_telemetry(vals, lines, meta)
                                 last_telemetry_ts = now_s
 
-                        # Throttle PC/HID telemetry polling to every 1.5s during web streaming
+                        # Throttle PC/HID telemetry polling to every 2.5s during web streaming
                         now_t = time.perf_counter()
-                        if now_t - last_telemetry_ts >= 1.5:
+                        if now_t - last_telemetry_ts >= 2.5:
                             last_telemetry_ts = now_t
                             _, lines, vals = self._collect()
                             self.on_telemetry(vals, lines, meta)
@@ -1125,7 +1065,7 @@ class StatsEngine(threading.Thread):
                     if self._web_worker is not None:
                         self._web_worker.stop()
                         self._web_worker = None
-                        last_frame_key = None
+                        last_rgb0 = None
                         fps_times.clear()
 
                     blocks, lines, vals = self._collect()
