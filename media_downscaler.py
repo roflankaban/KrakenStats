@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import OrderedDict
 import hashlib
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -12,7 +13,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 from PIL import Image, ImageSequence
@@ -23,6 +24,18 @@ MAX_DISK_CACHE_BYTES = 150 * 1024 * 1024  # 150 MB
 MAX_MEM_CACHE_BYTES = 32 * 1024 * 1024    # 32 MB
 FAILED_TTL_SEC = 120.0
 _CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+_BELOW_NORMAL_PRIORITY_CLASS = 0x00004000 if sys.platform == "win32" else 0
+_FFMPEG_FLAGS = _CREATE_NO_WINDOW | _BELOW_NORMAL_PRIORITY_CLASS
+
+_CUVID_DECODERS = {
+    "h264": "h264_cuvid",
+    "hevc": "hevc_cuvid",
+    "vp9": "vp9_cuvid",
+    "av1": "av1_cuvid",
+    "vp8": "vp8_cuvid",
+    "mpeg4": "mpeg4_cuvid",
+}
+_PASSTHROUGH_CODECS = ("h264", "vp8", "vp9", "av1")
 
 
 def find_ffmpeg() -> Optional[str]:
@@ -30,6 +43,21 @@ def find_ffmpeg() -> Optional[str]:
     if p and os.path.exists(p):
         return p
     for cand in (r"C:\ffmpeg\bin\ffmpeg.exe", r"C:\Program Files\ffmpeg\bin\ffmpeg.exe"):
+        if os.path.exists(cand):
+            return cand
+    return None
+
+
+def find_ffprobe() -> Optional[str]:
+    ffmpeg = find_ffmpeg()
+    if ffmpeg:
+        sibling = os.path.join(os.path.dirname(ffmpeg), "ffprobe.exe" if sys.platform == "win32" else "ffprobe")
+        if os.path.exists(sibling):
+            return sibling
+    p = shutil.which("ffprobe")
+    if p and os.path.exists(p):
+        return p
+    for cand in (r"C:\ffmpeg\bin\ffprobe.exe", r"C:\Program Files\ffmpeg\bin\ffprobe.exe"):
         if os.path.exists(cand):
             return cand
     return None
@@ -119,6 +147,8 @@ def _downscale_gif_ffmpeg(data: bytes) -> Optional[Tuple[bytes, str]]:
             f.write(data)
         cmd = [
             ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-threads", "2",
+            "-filter_threads", "1",
             "-i", tmp_in,
             "-vf", f"scale={TARGET_MAX}:{TARGET_MAX}:force_original_aspect_ratio=decrease:flags=fast_bilinear,fps=24",
             "-c:v", "libwebp_anim",
@@ -134,7 +164,7 @@ def _downscale_gif_ffmpeg(data: bytes) -> Optional[Tuple[bytes, str]]:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=15,
-            creationflags=_CREATE_NO_WINDOW,
+            creationflags=_FFMPEG_FLAGS,
         )
         if res.returncode == 0 and os.path.exists(tmp_out) and os.path.getsize(tmp_out) > 100:
             with open(tmp_out, "rb") as f:
@@ -295,13 +325,16 @@ def read_mp4_range(
 
 
 class VideoDownscaler:
-    """Locally transcodes authenticated videos to cached <=320x320 MP4 (NVENC -> libx264)."""
+    """Locally transcodes authenticated videos to cached <=320x320 MP4 (CUVID+NVENC -> CPU1+NVENC -> CPU1+x264)."""
 
     def __init__(self) -> None:
         self.ffmpeg = find_ffmpeg()
+        self.ffprobe = find_ffprobe()
         self._guard = threading.Lock()
         self._url_locks: Dict[str, threading.Lock] = {}
         self._failed: Dict[str, float] = {}
+        self._passthrough: Set[str] = set()
+        self.cuvid_ok: Optional[bool] = None
         self.nvenc_ok: Optional[bool] = None
         _ensure_cache_dir()
 
@@ -312,6 +345,52 @@ class VideoDownscaler:
                 lk = threading.Lock()
                 self._url_locks[key] = lk
             return lk
+
+    def _probe_video(self, url: str, hdr_arg: str) -> Optional[Tuple[str, int, int, int]]:
+        """Return (codec_name, width, height, rotation_deg) via ffprobe, or None on error."""
+        if not self.ffprobe:
+            return None
+        try:
+            cmd: List[str] = [
+                self.ffprobe,
+                "-v", "error",
+            ]
+            if hdr_arg and url.startswith(("http://", "https://")):
+                cmd += ["-headers", hdr_arg]
+            cmd += [
+                "-select_streams", "v:0",
+                "-show_entries", "stream=codec_name,width,height:stream_side_data=rotation",
+                "-of", "json",
+                url,
+            ]
+            res = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=6,
+                creationflags=_FFMPEG_FLAGS,
+            )
+            if res.returncode != 0 or not res.stdout:
+                return None
+            payload = json.loads(res.stdout.decode("utf-8", "ignore"))
+            streams = payload.get("streams") or []
+            if not streams:
+                return None
+            st = streams[0]
+            codec = str(st.get("codec_name") or "").strip().lower()
+            width = int(st.get("width") or 0)
+            height = int(st.get("height") or 0)
+            rotation = 0
+            for sd in st.get("side_data_list") or []:
+                if "rotation" in sd:
+                    try:
+                        rotation = int(round(float(sd["rotation"])))
+                    except Exception:
+                        rotation = 0
+                    break
+            return codec, width, height, rotation
+        except Exception:
+            return None
 
     def get_or_transcode(
         self,
@@ -332,6 +411,8 @@ class VideoDownscaler:
             return out_path
 
         with self._guard:
+            if key in self._passthrough:
+                return None
             failed_at = self._failed.get(key)
             if failed_at is not None and (time.monotonic() - failed_at) < FAILED_TTL_SEC:
                 return None
@@ -340,6 +421,9 @@ class VideoDownscaler:
         with lk:
             if os.path.exists(out_path) and os.path.getsize(out_path) > 1024:
                 return out_path
+            with self._guard:
+                if key in self._passthrough:
+                    return None
 
             _ensure_cache_dir()
             tmp_path = out_path + f".{threading.get_ident()}.tmp.mp4"
@@ -354,44 +438,105 @@ class VideoDownscaler:
             if referer:
                 hdr_lines.append(f"Referer: {referer}")
             hdr_arg = ("\r\n".join(hdr_lines) + "\r\n") if hdr_lines else ""
+            is_http = bool(hdr_arg and url.startswith(("http://", "https://")))
 
-            encoders = []
+            probe = self._probe_video(url, hdr_arg)
+            codec = ""
+            tw = 0
+            th = 0
+            rotation = 0
+            if probe is not None:
+                codec, w, h, rotation = probe
+                if w > 0 and h > 0:
+                    if max(w, h) <= 340 and codec in _PASSTHROUGH_CODECS:
+                        with self._guard:
+                            self._passthrough.add(key)
+                        return None
+                    scale = min(TARGET_MAX / w, TARGET_MAX / h)
+                    tw = max(2, int(round(w * scale)) & ~1)
+                    th = max(2, int(round(h * scale)) & ~1)
+
+            pipelines: List[Tuple[str, List[str]]] = []
+
+            # 1) Pure hardware NVDEC CUVID decode + ASIC -resize -> h264_nvenc (near-zero CPU!)
+            if (
+                self.cuvid_ok is not False
+                and self.nvenc_ok is not False
+                and codec in _CUVID_DECODERS
+                and (abs(rotation) % 180 == 0)
+                and tw >= 2
+                and th >= 2
+            ):
+                cmd_cuvid = [
+                    self.ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                    "-threads", "1",
+                ]
+                if is_http:
+                    cmd_cuvid += ["-headers", hdr_arg]
+                cmd_cuvid += [
+                    "-c:v", _CUVID_DECODERS[codec], "-resize", f"{tw}x{th}",
+                    "-i", url,
+                    "-r", "30", "-threads", "1",
+                    "-c:v", "h264_nvenc", "-preset", "p1", "-cq", "28", "-pix_fmt", "nv12",
+                    "-an", "-movflags", "+faststart",
+                    tmp_path,
+                ]
+                pipelines.append(("cuvid_nvenc", cmd_cuvid))
+
+            # 2) Strict single-thread CPU decode/scale + NVENC (handles rotated or non-CUVID sources)
             if self.nvenc_ok is not False:
-                encoders.append(("nvenc", ["-c:v", "h264_nvenc", "-preset", "p1", "-cq", "28", "-pix_fmt", "yuv420p"]))
-            encoders.append(("x264", ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "28", "-pix_fmt", "yuv420p"]))
+                cmd_cpu_nvenc = [
+                    self.ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                    "-threads", "1", "-filter_threads", "1", "-filter_complex_threads", "1",
+                ]
+                if is_http:
+                    cmd_cpu_nvenc += ["-headers", hdr_arg]
+                cmd_cpu_nvenc += [
+                    "-i", url,
+                    "-vf", vf, "-threads", "1",
+                    "-c:v", "h264_nvenc", "-preset", "p1", "-cq", "28", "-pix_fmt", "yuv420p",
+                    "-an", "-movflags", "+faststart",
+                    tmp_path,
+                ]
+                pipelines.append(("cpu1_nvenc", cmd_cpu_nvenc))
 
-            for label, vargs in encoders:
+            # 3) Universal single-thread libx264 fallback
+            cmd_x264 = [
+                self.ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-threads", "1", "-filter_threads", "1", "-filter_complex_threads", "1",
+            ]
+            if is_http:
+                cmd_x264 += ["-headers", hdr_arg]
+            cmd_x264 += [
+                "-i", url,
+                "-vf", vf, "-threads", "1",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28", "-pix_fmt", "yuv420p",
+                "-an", "-movflags", "+faststart",
+                tmp_path,
+            ]
+            pipelines.append(("cpu1_x264", cmd_x264))
+
+            for label, cmd in pipelines:
                 try:
-                    cmd = [self.ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
-                    if hdr_arg and url.startswith(("http://", "https://")):
-                        cmd += ["-headers", hdr_arg]
-                    cmd += [
-                        "-i", url,
-                        "-vf", vf,
-                        *vargs,
-                        "-an",
-                        "-movflags", "+faststart",
-                        tmp_path,
-                    ]
                     res = subprocess.run(
                         cmd,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         timeout=25,
-                        creationflags=_CREATE_NO_WINDOW,
+                        creationflags=_FFMPEG_FLAGS,
                     )
                     if res.returncode == 0 and os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 1024:
-                        if label == "nvenc":
+                        if label in ("cuvid_nvenc", "cpu1_nvenc"):
                             self.nvenc_ok = True
                         os.replace(tmp_path, out_path)
                         _prune_disk_cache()
                         with self._guard:
                             self._failed.pop(key, None)
                         return out_path
-                    if label == "nvenc":
+                    if label == "cpu1_nvenc":
                         self.nvenc_ok = False
                 except Exception:
-                    if label == "nvenc":
+                    if label == "cpu1_nvenc":
                         self.nvenc_ok = False
                 finally:
                     if os.path.exists(tmp_path):
